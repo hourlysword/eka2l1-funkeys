@@ -1,0 +1,876 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Fri, 30 Oct 2026 23:41:37 -0400
+Subject: [PATCH] 12L1R: a TLB miss faults, so a single access needs no compare
+
+The flat TLB's word of a page not held was 0, which a single access's lookup
+compared with before branching to the slow path. The compare overwrote the
+host flags, so an access in code whose guest flags were live saved them first
+(four instructions) and put them back after. The word of such a page is now a
+guard word: the page's guest addresses plus it land in the kernel's half of
+the address space (0xC0000000 to 0xE0000000 on a 3G/1G split), where an
+access from user space faults. One guard word serves each 512 MB of guest
+addresses, so the table's pages start as copy-on-write views of the eight
+pages of a memfd, and only those holding a used page's word take memory. A
+SIGSEGV handler, installed at the core's first run (after the frontend's crash
+handler, which it hands every other fault), looks the faulting host address up
+among the single accesses' (registered as their slow paths are emitted) and
+goes on at the access's slow path, which keeps the host flags in the core
+state across its call. A single access is now an MVN, the word's load and the
+access, and leaves the host flags alone: no save before it, no restore after,
+but for a load of PC. LDM, STM, a stack run's start and the general chain
+check the host address against 0xC0000000 instead of the word against 0. Once
+the 3D view runs, the table neither flushes nor misses, so nothing faults.
+EKA2L1_12L1R_FAULT_TLB=0 compares with 0 as before, and so does a host
+without memfd or the handler. The TLB's counts include the faults.
+---
+ src/emu/cpu/include/cpu/12l1r/arm_12l1r.h     |  14 ++
+ src/emu/cpu/include/cpu/12l1r/block_gen.h     |  14 ++
+ src/emu/cpu/include/cpu/12l1r/core_state.h    |   5 +
+ src/emu/cpu/include/cpu/12l1r/tlb.h           |  68 ++++--
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |   2 +-
+ src/emu/cpu/src/12l1r/arm_12l1r.cpp           | 211 +++++++++++++++++-
+ src/emu/cpu/src/12l1r/block_gen.cpp           |  25 +++
+ src/emu/cpu/src/12l1r/core_state.cpp          |   4 +-
+ src/emu/cpu/src/12l1r/visit_session.cpp       | 127 +++++++++--
+ 9 files changed, 417 insertions(+), 53 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/arm_12l1r.h b/src/emu/cpu/include/cpu/12l1r/arm_12l1r.h
+index 27aa16b50..4f6e77437 100644
+--- a/src/emu/cpu/include/cpu/12l1r/arm_12l1r.h
++++ b/src/emu/cpu/include/cpu/12l1r/arm_12l1r.h
+@@ -37,6 +37,11 @@ namespace eka2l1::arm {
+     private:
+         friend class r12l1::dashixiong_block;
+ 
++        // The TLB's pages not held as guard words, whose accesses fault, and a fault handler going on at their slow
++        // paths (tlb.h); the handler is installed at the first run
++        bool fault_tlb_;
++        bool fault_handler_ready_;
++
+         // One mapping for the flat TLB and the core state right after it, where the recompiled code reads the table
+         // below CORE_STATE_REG (tlb.h)
+         std::uint8_t *state_area_;
+@@ -52,8 +57,10 @@ namespace eka2l1::arm {
+         // EKA2L1_12L1R_TLB_STATS=1: the TLB's counts in the log every 5 s
+         bool tlb_stats_;
+         std::uint64_t tlb_stats_since_us_;
++        std::uint32_t tlb_stats_faults_;
+ 
+         void report_tlb_stats();
++        void install_fault_handler();
+ 
+     public:
+         explicit r12l1_core(arm::exclusive_monitor *monitor, const std::size_t page_bits);
+@@ -94,6 +101,13 @@ namespace eka2l1::arm {
+         void clear_instruction_cache() override;
+         void imb_range(address addr, std::size_t size) override;
+ 
++        bool fault_tlb() const {
++            return fault_tlb_;
++        }
++
++        // The slow path of the recompiled access at a host address, or null (for the fault handler)
++        const void *fault_target(const std::uintptr_t pc) const;
++
+         bool should_clear_old_memory_map() const {
+             return true;
+         }
+diff --git a/src/emu/cpu/include/cpu/12l1r/block_gen.h b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+index 76dccaef5..df7d42168 100644
+--- a/src/emu/cpu/include/cpu/12l1r/block_gen.h
++++ b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+@@ -28,6 +28,7 @@
+ 
+ #include <cstdint>
+ #include <map>
++#include <unordered_map>
+ #include <vector>
+ 
+ namespace eka2l1::arm {
+@@ -59,6 +60,11 @@ namespace eka2l1::arm::r12l1 {
+ 
+         block_cache cache_;
+ 
++        // With the fault TLB, each single access's host address and its slow path's: a miss faults at the access, and
++        // the fault handler goes on at the slow path. Cleared with the code space; a block flushed alone leaves its
++        // entries, whose code doesn't run again before the code space is cleared.
++        std::unordered_map<std::uint32_t, std::uint32_t> fault_targets_;
++
+         void *dispatch_func_;
+         const void *dispatch_ent_for_block_;
+         const void *fast_dispatch_ent_;
+@@ -150,6 +156,14 @@ namespace eka2l1::arm::r12l1 {
+             return current_fpscr_;
+         }
+ 
++        // Whether the TLB's pages not held fault (the core's choice, for its life): single accesses compare nothing,
++        // and register their slow paths
++        bool fault_tlb() const;
++        void register_fault_target(const std::uint8_t *access, const std::uint8_t *slow_path);
++
++        // The slow path of the access at a host address, or null: from the fault handler, so nothing but a lookup
++        const void *fault_target(const std::uintptr_t pc) const;
++
+         // Whether the ARM instruction at addr is a load or store that emit_memory_access or emit_memory_access_chain
+         // translates (neither reads the host flags before its own compares overwrite them); false if unreadable
+         bool is_arm_memory_access(const vaddress addr);
+diff --git a/src/emu/cpu/include/cpu/12l1r/core_state.h b/src/emu/cpu/include/cpu/12l1r/core_state.h
+index 72cbb9d60..57c5be857 100644
+--- a/src/emu/cpu/include/cpu/12l1r/core_state.h
++++ b/src/emu/cpu/include/cpu/12l1r/core_state.h
+@@ -37,6 +37,11 @@ namespace eka2l1::arm::r12l1 {
+         std::uint32_t exclusive_state_;
+         std::uint32_t fpscr_host_;
+ 
++        // The host flags while a single access's slow path runs, with the fault TLB (the access compared nothing, so
++        // the host flags may hold the guest's)
++        std::uint32_t host_flags_;
++        std::uint32_t padding_;
++
+         explicit core_state();
+     };
+ 
+diff --git a/src/emu/cpu/include/cpu/12l1r/tlb.h b/src/emu/cpu/include/cpu/12l1r/tlb.h
+index c5db9d1e8..447798493 100644
+--- a/src/emu/cpu/include/cpu/12l1r/tlb.h
++++ b/src/emu/cpu/include/cpu/12l1r/tlb.h
+@@ -116,10 +116,8 @@ namespace eka2l1::arm::r12l1 {
+     };
+ 
+     // The guest's pages in a flat table: a word for each 4 KB page of the 32-bit address space, the page's host
+-    // address less its guest address (modulo the pointer width), or 0 for a page the table doesn't hold. A guest
+-    // address in a held page plus the page's word is its host address, so the recompiled code uses the word as a load
+-    // or store's register offset. A page whose host address equals its guest address would have a word of 0 as well:
+-    // the table leaves such a page out, and its accesses take the slow path.
++    // address less its guest address (modulo the pointer width). A guest address in a held page plus the page's word is
++    // its host address, so the recompiled code uses the word as a load or store's register offset.
+     //
+     // The table ends where the core state begins: page p's word lies at the core state's address - 4 - 4p, which the
+     // recompiled code reads as [CORE_STATE_REG, ~p, lsl #2], ~p being one MVN of the guest address shifted right by the
+@@ -127,16 +125,30 @@ namespace eka2l1::arm::r12l1 {
+     // 512-slot TLB before took an entry's address, a tag's load and compare and a second load; and as no slot is
+     // shared, no page evicts another.
+     //
++    // The word of a page the table doesn't hold makes its accesses fault: the page's guest addresses plus the word land
++    // in the kernel's half of a 32-bit ARM Linux process's address space (a 3G/1G split), where every access from user
++    // space faults, and the fault handler (arm_12l1r.cpp) goes on at the access's slow path. So a single access needs
++    // no compare, and leaves the host flags alone. One guard word serves all the pages of 512 MB of guest addresses:
++    // the table's host pages start as copy-on-write views of one page of guard words each, and only those holding the
++    // word of a page the guest used take memory. Without the handler (EKA2L1_12L1R_FAULT_TLB=0, or a host without one)
++    // the word is 0, which the lookups compare with; a page whose host address equals its guest address would need a 0
++    // word as well, so it is left out then and takes the slow path.
++    //
+     // No permissions are kept: the slow path never checked one (mmu_base's reads and writes go to the host page
+     // whatever its permission), so a write to a read-only page reached host memory the slow way before and does
+     // the fast way now.
+-    //
+-    // The table's 4 MB are address space: only the host pages holding the word of a page the guest used take memory
+-    // (one for each 4 MB of guest addresses).
+     static constexpr std::uint32_t TLB_PAGE_BITS = 12;
+     static constexpr std::uint32_t TLB_PAGE_COUNT = 1u << (32 - TLB_PAGE_BITS);
+     static constexpr std::size_t TLB_TABLE_SIZE = static_cast<std::size_t>(TLB_PAGE_COUNT) * sizeof(std::uint32_t);
+ 
++    // Where the guard words send accesses: [TLB_GUARD_LOW, TLB_GUARD_LOW + TLB_GUARD_SIZE), above the user space of a
++    // 3G/1G split and below the vectors page at 0xFFFF0000, which user space may read. A guard word serves
++    // TLB_GUARD_SIZE bytes of guest addresses: TLB_GUARD_REGIONS of them cover the 4 GB.
++    static constexpr std::uint32_t TLB_GUARD_LOW = 0xC0000000;
++    static constexpr std::uint32_t TLB_GUARD_REGION_BITS = 29;
++    static constexpr std::uint32_t TLB_GUARD_SIZE = 1u << TLB_GUARD_REGION_BITS;
++    static constexpr std::uint32_t TLB_GUARD_REGIONS = 1u << (32 - TLB_GUARD_REGION_BITS);
++
+     struct flat_tlb {
+     public:
+         // The core state's address: page p's word is table_end[-1 - p]
+@@ -145,30 +157,44 @@ namespace eka2l1::arm::r12l1 {
+         // The memory model's pages, at least the table's: one of them is 1 << (page_bits - TLB_PAGE_BITS) words
+         std::size_t page_bits;
+ 
+-        // The pages whose word went from 0 to a value, for a flush to clear (not the whole table): a page dirtied and
+-        // filled again before a flush is listed twice, which costs a store
++        // The words of pages not held are guard words (fault handler), not 0
++        bool faulting;
++
++        // The pages whose word went from absent to a value, for a flush to clear (not the whole table): a page dirtied
++        // and filled again before a flush is listed twice, which costs a store
+         std::vector<vaddress> filled;
+ 
+-        // For EKA2L1_12L1R_TLB_STATS: words filled from 0, flushes, words a flush cleared
++        // For EKA2L1_12L1R_TLB_STATS: words filled, flushes, words a flush cleared
+         std::uint64_t fill_count;
+         std::uint64_t flush_count;
+         std::uint64_t cleared_count;
+ 
+-        explicit flat_tlb(std::uint32_t *table_end, const std::size_t page_bits)
++        explicit flat_tlb(std::uint32_t *table_end, const std::size_t page_bits, const bool faulting)
+             : table_end(table_end)
+             , page_bits((page_bits < TLB_PAGE_BITS) ? TLB_PAGE_BITS : page_bits)
++            , faulting(faulting)
+             , fill_count(0)
+             , flush_count(0)
+             , cleared_count(0) {
+         }
+ 
++        // The guard word of a page: its guest addresses plus it land in [TLB_GUARD_LOW, TLB_GUARD_LOW + TLB_GUARD_SIZE)
++        static constexpr std::uint32_t guard_word(const vaddress page) {
++            return TLB_GUARD_LOW - ((page >> (TLB_GUARD_REGION_BITS - TLB_PAGE_BITS)) << TLB_GUARD_REGION_BITS);
++        }
++
++        // The word of a page not held
++        std::uint32_t absent_word(const vaddress page) const {
++            return faulting ? guard_word(page) : 0;
++        }
++
+         std::uint32_t &word(const vaddress page) {
+             return table_end[-1 - static_cast<std::ptrdiff_t>(page)];
+         }
+ 
+         void flush() {
+             for (const vaddress page : filled) {
+-                word(page) = 0;
++                word(page) = absent_word(page);
+             }
+ 
+             flush_count++;
+@@ -181,16 +207,17 @@ namespace eka2l1::arm::r12l1 {
+             const std::uint32_t offset = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(host)
+                 - static_cast<std::uintptr_t>(addr));
+ 
+-            if (offset == 0) {
+-                return;
+-            }
+-
+             const std::size_t shift = page_bits - TLB_PAGE_BITS;
+             const vaddress first = (addr >> page_bits) << shift;
+ 
++            // A word the absent one's can't be told from it: the page stays out (its accesses take the slow path)
++            if (offset == absent_word(first)) {
++                return;
++            }
++
+             for (vaddress page = first; page < first + (1u << shift); page++) {
+                 std::uint32_t &entry = word(page);
+-                if (entry == 0) {
++                if (entry == absent_word(page)) {
+                     filled.push_back(page);
+                     fill_count++;
+                 }
+@@ -204,13 +231,14 @@ namespace eka2l1::arm::r12l1 {
+             const vaddress first = (addr >> page_bits) << shift;
+ 
+             for (vaddress page = first; page < first + (1u << shift); page++) {
+-                word(page) = 0;
++                word(page) = absent_word(page);
+             }
+         }
+ 
+         std::uint8_t *lookup(const vaddress addr) {
+-            const std::uint32_t offset = word(addr >> TLB_PAGE_BITS);
+-            if (offset == 0) {
++            const vaddress page = addr >> TLB_PAGE_BITS;
++            const std::uint32_t offset = word(page);
++            if (offset == absent_word(page)) {
+                 return nullptr;
+             }
+ 
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index be994b25f..dd4ac73e3 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -155,7 +155,7 @@ namespace eka2l1::arm::r12l1 {
+         common::armgen::arm_reg emit_address_lookup(common::armgen::arm_reg base, std::uint8_t **lookup_route = nullptr);
+ 
+         // For a single access: the page's host offset in the returned register (into, if given, otherwise one of the
+-        // register cache's), a miss in the flags as LOOKUP_MISS (visit_session.cpp)
++        // register cache's); without the fault TLB, a miss in the flags as LOOKUP_MISS (visit_session.cpp)
+         common::armgen::arm_reg emit_address_offset_lookup(common::armgen::arm_reg base,
+             const common::armgen::arm_reg into = common::armgen::INVALID_REG);
+ 
+diff --git a/src/emu/cpu/src/12l1r/arm_12l1r.cpp b/src/emu/cpu/src/12l1r/arm_12l1r.cpp
+index 68346f947..55df36352 100644
+--- a/src/emu/cpu/src/12l1r/arm_12l1r.cpp
++++ b/src/emu/cpu/src/12l1r/arm_12l1r.cpp
+@@ -21,34 +21,182 @@
+ #include <common/virtualmem.h>
+ #include <cpu/12l1r/arm_12l1r.h>
+ 
++#include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cstdlib>
++#include <cstring>
+ #include <new>
+ 
++#if defined(__linux__) && defined(__arm__)
++#define R12L1_FAULT_TLB 1
++#include <signal.h>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <ucontext.h>
++#include <unistd.h>
++#else
++#define R12L1_FAULT_TLB 0
++#endif
++
+ namespace eka2l1::arm {
+     // The flat TLB, then the core state in a host page of its own
+     static constexpr std::size_t STATE_AREA_SIZE = r12l1::TLB_TABLE_SIZE + 0x1000;
+     static_assert(sizeof(r12l1::core_state) <= 0x1000);
+ 
+-    static std::uint8_t *map_state_area() {
++#if R12L1_FAULT_TLB
++    // The cores the fault handler serves, the handler installed before it, and the faults it served
++    static constexpr int MAX_FAULT_CORES = 4;
++    static std::atomic<r12l1_core *> fault_cores[MAX_FAULT_CORES];
++    static struct sigaction previous_segv;
++    static std::atomic<bool> segv_installed(false);
++    static std::atomic<std::uint32_t> fault_count(0);
++
++    // A fault at a guard address (tlb.h) from one of the recompiled code's single accesses goes on at the access's
++    // slow path. Anything else goes to the handler installed before (the frontend's crash report), or takes the
++    // default action.
++    static void on_segv(int sig, siginfo_t *info, void *context) {
++        ucontext_t *uc = static_cast<ucontext_t *>(context);
++        const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(info->si_addr);
++
++        if ((addr >= r12l1::TLB_GUARD_LOW) && (addr - r12l1::TLB_GUARD_LOW < r12l1::TLB_GUARD_SIZE)) {
++            for (std::atomic<r12l1_core *> &slot : fault_cores) {
++                const r12l1_core *core = slot.load(std::memory_order_acquire);
++                const void *target = core ? core->fault_target(uc->uc_mcontext.arm_pc) : nullptr;
++
++                if (target) {
++                    uc->uc_mcontext.arm_pc = reinterpret_cast<std::uintptr_t>(target);
++                    fault_count.fetch_add(1, std::memory_order_relaxed);
++                    return;
++                }
++            }
++        }
++
++        if ((previous_segv.sa_flags & SA_SIGINFO) && previous_segv.sa_sigaction) {
++            previous_segv.sa_sigaction(sig, info, context);
++        } else if ((previous_segv.sa_handler != SIG_DFL) && (previous_segv.sa_handler != SIG_IGN)) {
++            previous_segv.sa_handler(sig);
++        } else {
++            // On the way back the access faults again, then with the default action
++            signal(SIGSEGV, SIG_DFL);
++        }
++    }
++
++    // The table's pages as copy-on-write views of one page of guard words for each TLB_GUARD_SIZE of guest addresses,
++    // a memfd's pages (the syscall itself: the console's C library may lack the wrapper); false if the host won't
++    static bool map_guard_table(std::uint8_t *area) {
++        const int fd = static_cast<int>(syscall(__NR_memfd_create, "eka2l1-12l1r-tlb", 1u));
++        if (fd < 0) {
++            return false;
++        }
++
++        static constexpr std::size_t GUARD_PAGES_SIZE = r12l1::TLB_GUARD_REGIONS * 0x1000;
++        bool ok = (ftruncate(fd, GUARD_PAGES_SIZE) == 0);
++
++        if (ok) {
++            void *pattern = mmap(nullptr, GUARD_PAGES_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++            ok = (pattern != MAP_FAILED);
++
++            if (ok) {
++                std::uint32_t *words = static_cast<std::uint32_t *>(pattern);
++                for (std::uint32_t region = 0; region < r12l1::TLB_GUARD_REGIONS; region++) {
++                    const std::uint32_t guard = r12l1::flat_tlb::guard_word(
++                        region << (r12l1::TLB_GUARD_REGION_BITS - r12l1::TLB_PAGE_BITS));
++                    std::fill(words + region * 1024, words + (region + 1) * 1024, guard);
++                }
++
++                munmap(pattern, GUARD_PAGES_SIZE);
++            }
++        }
++
++        // The words of the guest's pages run backwards from the table's end (tlb.h): table page t holds those of guest
++        // pages 1024 * (1023 - t) to 1024 * (1023 - t) + 1023
++        static constexpr std::uint32_t TABLE_PAGES = r12l1::TLB_TABLE_SIZE / 0x1000;
++        static constexpr std::uint32_t TABLE_PAGES_PER_REGION = TABLE_PAGES / r12l1::TLB_GUARD_REGIONS;
++
++        for (std::uint32_t t = 0; ok && (t < TABLE_PAGES); t++) {
++            const std::uint32_t region = (TABLE_PAGES - 1 - t) / TABLE_PAGES_PER_REGION;
++            void *at = mmap(area + t * 0x1000, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd,
++                static_cast<off_t>(region) * 0x1000);
++            ok = (at == area + t * 0x1000);
++        }
++
++        close(fd);
++        return ok;
++    }
++#endif
++
++    // EKA2L1_12L1R_FAULT_TLB=0: the TLB's pages not held as words of 0, which every lookup compares with, as before.
++    // A core the handler serves takes a slot (released with it).
++    static bool fault_tlb_wanted(r12l1_core *core) {
++#if R12L1_FAULT_TLB
++        const char *value = std::getenv("EKA2L1_12L1R_FAULT_TLB");
++        if (value && (value[0] == '0')) {
++            return false;
++        }
++
++        for (std::atomic<r12l1_core *> &slot : fault_cores) {
++            r12l1_core *expected = nullptr;
++            if (slot.compare_exchange_strong(expected, core)) {
++                return true;
++            }
++        }
++
++        LOG_WARN(CPU_12L1R, "No fault handler slot for another core: its TLB lookups compare with 0");
++#else
++        (void)core;
++#endif
++        return false;
++    }
++
++    static std::uint8_t *map_state_area(bool &faulting) {
+         void *area = common::map_memory(STATE_AREA_SIZE);
+-        if (!area || (area == reinterpret_cast<void *>(-1)) || !common::commit(area, STATE_AREA_SIZE, prot_read_write)) {
++        if (!area || (area == reinterpret_cast<void *>(-1))) {
++            LOG_ERROR(CPU_12L1R, "No address space for the TLB and the core state ({} bytes)", STATE_AREA_SIZE);
++            throw std::bad_alloc();
++        }
++
++        std::uint8_t *base = reinterpret_cast<std::uint8_t *>(area);
++        bool ok = false;
++
++#if R12L1_FAULT_TLB
++        if (faulting && map_guard_table(base)) {
++            ok = common::commit(base + r12l1::TLB_TABLE_SIZE, STATE_AREA_SIZE - r12l1::TLB_TABLE_SIZE, prot_read_write);
++        } else {
++            if (faulting) {
++                LOG_WARN(CPU_12L1R, "No guard pages for the TLB: its lookups compare with 0");
++                faulting = false;
++            }
++
++            // Afresh over the whole area, whatever a failed guard mapping left of it
++            ok = (mmap(base, STATE_AREA_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)
++                == base);
++        }
++#else
++        faulting = false;
++        ok = common::commit(base, STATE_AREA_SIZE, prot_read_write);
++#endif
++
++        if (!ok) {
+             LOG_ERROR(CPU_12L1R, "No memory for the TLB and the core state ({} bytes)", STATE_AREA_SIZE);
+             throw std::bad_alloc();
+         }
+ 
+-        return reinterpret_cast<std::uint8_t *>(area);
++        return base;
+     }
+ 
+     r12l1_core::r12l1_core(arm::exclusive_monitor *monitor, const std::size_t page_bits)
+-        : state_area_(map_state_area())
++        : fault_tlb_(fault_tlb_wanted(this))
++        , fault_handler_ready_(false)
++        , state_area_(map_state_area(fault_tlb_))
+         , jit_state_(*new (state_area_ + r12l1::TLB_TABLE_SIZE) r12l1::core_state())
+-        , mem_cache_(reinterpret_cast<std::uint32_t *>(&jit_state_), page_bits)
++        , mem_cache_(reinterpret_cast<std::uint32_t *>(&jit_state_), page_bits, fault_tlb_)
+         , big_block_(nullptr)
+         , monitor_(reinterpret_cast<arm::r12l1::exclusive_monitor *>(monitor))
+         , target_ticks_run_(0)
+         , tlb_stats_(false)
+-        , tlb_stats_since_us_(0) {
++        , tlb_stats_since_us_(0)
++        , tlb_stats_faults_(0) {
+         const char *stats = std::getenv("EKA2L1_12L1R_TLB_STATS");
+         tlb_stats_ = stats && (stats[0] == '1');
+ 
+@@ -56,6 +204,13 @@ namespace eka2l1::arm {
+     }
+ 
+     r12l1_core::~r12l1_core() {
++#if R12L1_FAULT_TLB
++        for (std::atomic<r12l1_core *> &slot : fault_cores) {
++            r12l1_core *expected = this;
++            slot.compare_exchange_strong(expected, nullptr);
++        }
++#endif
++
+         // The blocks first: the area holds the state they ran on
+         big_block_.reset();
+ 
+@@ -63,12 +218,41 @@ namespace eka2l1::arm {
+         common::unmap_memory(state_area_, STATE_AREA_SIZE);
+     }
+ 
++    const void *r12l1_core::fault_target(const std::uintptr_t pc) const {
++        return big_block_ ? big_block_->fault_target(pc) : nullptr;
++    }
++
++    // At the first run, so that it comes after the frontend's crash handler (installed once the system exists, before
++    // any guest code runs), which it hands every fault not its own
++    void r12l1_core::install_fault_handler() {
++        fault_handler_ready_ = true;
++
++#if R12L1_FAULT_TLB
++        bool expected = false;
++        if (segv_installed.compare_exchange_strong(expected, true)) {
++            struct sigaction action;
++            std::memset(&action, 0, sizeof(action));
++            action.sa_sigaction = on_segv;
++            action.sa_flags = SA_SIGINFO;
++            sigemptyset(&action.sa_mask);
++
++            if (sigaction(SIGSEGV, &action, &previous_segv) != 0) {
++                LOG_ERROR(CPU_12L1R, "The TLB's fault handler couldn't be installed");
++            }
++        }
++#endif
++    }
++
+     void r12l1_core::run(const std::uint32_t instruction_count) {
+         if (!jit_state_.should_break_) {
+             LOG_ERROR(CPU_12L1R, "Requesting a run while the recompiler is running!");
+             return;
+         }
+ 
++        if (fault_tlb_ && !fault_handler_ready_) {
++            install_fault_handler();
++        }
++
+         // Set the number of instruction that's targeted to run
+         target_ticks_run_ = instruction_count;
+         jit_state_.ticks_left_ = target_ticks_run_;
+@@ -210,8 +394,15 @@ namespace eka2l1::arm {
+         const std::uint64_t now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now().time_since_epoch()).count());
+ 
++#if R12L1_FAULT_TLB
++        const std::uint32_t faults = fault_count.load(std::memory_order_relaxed);
++#else
++        const std::uint32_t faults = 0;
++#endif
++
+         if (tlb_stats_since_us_ == 0) {
+             tlb_stats_since_us_ = now;
++            tlb_stats_faults_ = faults;
+             mem_cache_.fill_count = 0;
+             mem_cache_.flush_count = 0;
+             mem_cache_.cleared_count = 0;
+@@ -226,11 +417,13 @@ namespace eka2l1::arm {
+         const double per_flush = mem_cache_.flush_count
+             ? static_cast<double>(mem_cache_.cleared_count) / static_cast<double>(mem_cache_.flush_count) : 0.0;
+ 
+-        LOG_INFO(CPU_12L1R, "TLB: {:.0f} pages filled/s, {:.1f} flushes/s, {:.1f} pages cleared a flush, {} held",
+-            static_cast<double>(mem_cache_.fill_count) / secs, static_cast<double>(mem_cache_.flush_count) / secs,
+-            per_flush, mem_cache_.filled.size());
++        LOG_INFO(CPU_12L1R, "TLB: {:.0f} pages filled/s, {:.1f} flushes/s, {:.1f} pages cleared a flush, {} held, "
++            "{:.0f} faults/s", static_cast<double>(mem_cache_.fill_count) / secs,
++            static_cast<double>(mem_cache_.flush_count) / secs, per_flush, mem_cache_.filled.size(),
++            static_cast<double>(faults - tlb_stats_faults_) / secs);
+ 
+         tlb_stats_since_us_ = now;
++        tlb_stats_faults_ = faults;
+         mem_cache_.fill_count = 0;
+         mem_cache_.flush_count = 0;
+         mem_cache_.cleared_count = 0;
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index 2d6ce204a..c428f4c12 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -568,8 +568,33 @@ namespace eka2l1::arm::r12l1 {
+         cache_.flush_range(start, end);
+     }
+ 
++    bool dashixiong_block::fault_tlb() const {
++        return parent_->fault_tlb_;
++    }
++
++    void dashixiong_block::register_fault_target(const std::uint8_t *access, const std::uint8_t *slow_path) {
++        fault_targets_[static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(access))]
++            = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(slow_path));
++    }
++
++    const void *dashixiong_block::fault_target(const std::uintptr_t pc) const {
++        // Only the code space's addresses: a fault anywhere else (another thread's) never looks into the map
++        const std::uintptr_t space = reinterpret_cast<std::uintptr_t>(region);
++        if ((pc < space) || (pc - space >= region_size)) {
++            return nullptr;
++        }
++
++        const auto found = fault_targets_.find(static_cast<std::uint32_t>(pc));
++        if (found == fault_targets_.end()) {
++            return nullptr;
++        }
++
++        return reinterpret_cast<const void *>(static_cast<std::uintptr_t>(found->second));
++    }
++
+     void dashixiong_block::flush_all() {
+         clear_fast_dispatch();
++        fault_targets_.clear();
+ 
+         link_to_.clear();
+         cache_.flush_all();
+diff --git a/src/emu/cpu/src/12l1r/core_state.cpp b/src/emu/cpu/src/12l1r/core_state.cpp
+index 5aa56aa86..acabfdf93 100644
+--- a/src/emu/cpu/src/12l1r/core_state.cpp
++++ b/src/emu/cpu/src/12l1r/core_state.cpp
+@@ -28,7 +28,9 @@ namespace eka2l1::arm::r12l1 {
+         , ticks_left_(0)
+         , should_break_(1)
+         , current_aid_(0)
+-        , exclusive_state_(0) {
++        , exclusive_state_(0)
++        , host_flags_(0)
++        , padding_(0) {
+         std::fill(gprs_, gprs_ + sizeof(gprs_) / sizeof(std::uint32_t), 0);
+         std::fill(fprs_, fprs_ + sizeof(fprs_) / sizeof(std::uint32_t), 0);
+     }
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index 5e55989cd..ab8d522bc 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -622,14 +622,24 @@ namespace eka2l1::arm::r12l1 {
+         }
+ 
+         // The page's word, as emit_address_offset_lookup loads it, then the host address: the guest address plus the
+-        // word on a hit, the word itself (0) on a miss, for the caller's slow path. No branches.
++        // word on a hit, 0 on a miss, for the caller's slow path. No branches. A miss's word is 0, or with the fault TLB
++        // a guard word, which takes the address to TLB_GUARD_LOW or above.
+         big_block_->MVN(ALWAYS_SCRATCH1, common::armgen::operand2(base, common::armgen::ST_LSR, CPAGE_BITS));
+         big_block_->LDR(final_addr, CORE_STATE_REG, common::armgen::operand2(ALWAYS_SCRATCH1, common::armgen::ST_LSL, 2),
+             true, true, false);
+-        big_block_->CMP(final_addr, 0);
+-        big_block_->set_cc(common::CC_NEQ);
+-        big_block_->ADD(final_addr, final_addr, base);
+-        big_block_->set_cc(common::CC_AL);
++
++        if (big_block_->fault_tlb()) {
++            big_block_->ADD(final_addr, final_addr, base);
++            big_block_->CMPI2R(final_addr, TLB_GUARD_LOW, ALWAYS_SCRATCH1);
++            big_block_->set_cc(common::CC_HS);
++            big_block_->MOV(final_addr, 0);
++            big_block_->set_cc(common::CC_AL);
++        } else {
++            big_block_->CMP(final_addr, 0);
++            big_block_->set_cc(common::CC_NEQ);
++            big_block_->ADD(final_addr, final_addr, base);
++            big_block_->set_cc(common::CC_AL);
++        }
+ 
+         return final_addr;
+     }
+@@ -641,11 +651,16 @@ namespace eka2l1::arm::r12l1 {
+         // The page's word in the flat TLB below the core state, [CORE_STATE_REG, ~page, lsl #2] (tlb.h), left in a
+         // register for the load or store to use as its register offset ([guest address, offset] is the host
+         // address), and a miss in the flags: a word of 0, LOOKUP_MISS, for the caller to branch on. Three
+-        // instructions and a load, where the 512-slot TLB took five and two loads, the second after the first.
++        // instructions and a load, where the 512-slot TLB took five and two loads, the second after the first. With
++        // the fault TLB, two: a miss's guard word makes the access fault (single accesses), or the host address made
++        // from it TLB_GUARD_LOW or above, which the caller checks (LDM, STM, a stack run's start).
+         big_block_->MVN(offset_reg, common::armgen::operand2(base, common::armgen::ST_LSR, CPAGE_BITS));
+         big_block_->LDR(offset_reg, CORE_STATE_REG, common::armgen::operand2(offset_reg, common::armgen::ST_LSL, 2),
+             true, true, false);
+-        big_block_->CMP(offset_reg, 0);
++
++        if (!big_block_->fault_tlb()) {
++            big_block_->CMP(offset_reg, 0);
++        }
+ 
+         return offset_reg;
+     }
+@@ -989,6 +1004,24 @@ namespace eka2l1::arm::r12l1 {
+         common::armgen::fixup_branch to_resolve_across;
+         common::armgen::arm_reg offset_reg = common::armgen::INVALID_REG;
+ 
++        // SP's host address from the page's host offset. A miss: the word 0 (LOOKUP_MISS, branched on after the
++        // lookup), or with the fault TLB a guard word, which takes the window's low end to TLB_GUARD_LOW or above
++        const bool fault_tlb = big_block_->fault_tlb();
++        auto emit_host_sp = [&]() {
++            big_block_->ADD(STACK_HOST_REG, sp_mapped, offset_reg);
++
++            if (fault_tlb) {
++                common::armgen::arm_reg host_low = STACK_HOST_REG;
++                if (!low_is_sp) {
++                    big_block_->ADD(ALWAYS_SCRATCH1, low, offset_reg);
++                    host_low = ALWAYS_SCRATCH1;
++                }
++
++                big_block_->CMPI2R(host_low, TLB_GUARD_LOW, ALWAYS_SCRATCH2);
++                to_resolve = big_block_->B_CC(common::CC_HS);
++            }
++        };
++
+         if (!test && access_regs) {
+             // The window checked to lie in the low end's page first, then the lookup, which leaves the page's host
+             // offset in ALWAYS_SCRATCH2, the check's and free again: no register of the cache's taken for it
+@@ -997,18 +1030,22 @@ namespace eka2l1::arm::r12l1 {
+             to_resolve_across = big_block_->B_CC(common::CC_HI);
+ 
+             offset_reg = emit_address_offset_lookup(low, ALWAYS_SCRATCH2);
+-            to_resolve = big_block_->B_CC(LOOKUP_MISS);
++            if (!fault_tlb) {
++                to_resolve = big_block_->B_CC(LOOKUP_MISS);
++            }
+ 
+-            big_block_->ADD(STACK_HOST_REG, sp_mapped, offset_reg);
++            emit_host_sp();
+         } else if (!test) {
+             offset_reg = emit_address_offset_lookup(low);
+-            to_resolve = big_block_->B_CC(LOOKUP_MISS);
++            if (!fault_tlb) {
++                to_resolve = big_block_->B_CC(LOOKUP_MISS);
++            }
+ 
+             big_block_->UBFX(ALWAYS_SCRATCH2, low, 0, CPAGE_BITS);
+             big_block_->CMPI2R(ALWAYS_SCRATCH2, CPAGE_SIZE - size, ALWAYS_SCRATCH1);
+             to_resolve_across = big_block_->B_CC(common::CC_HI);
+ 
+-            big_block_->ADD(STACK_HOST_REG, sp_mapped, offset_reg);
++            emit_host_sp();
+         } else {
+             to_resolve = big_block_->B();
+         }
+@@ -1284,6 +1321,7 @@ namespace eka2l1::arm::r12l1 {
+         common::armgen::arm_reg offset_reg = common::armgen::INVALID_REG;
+         common::armgen::fixup_branch to_slow;
+         common::armgen::fixup_branch to_slow_across;
++        const bool fault_tlb = big_block_->fault_tlb();
+ 
+         if (access_regs_enabled()) {
+             // The words checked to lie in the low end's page first, then the lookup, which leaves the page's host
+@@ -1293,10 +1331,14 @@ namespace eka2l1::arm::r12l1 {
+             to_slow_across = big_block_->B_CC(common::CC_HI);
+ 
+             offset_reg = emit_address_offset_lookup(host, ALWAYS_SCRATCH2);
+-            to_slow = big_block_->B_CC(LOOKUP_MISS);
++            if (!fault_tlb) {
++                to_slow = big_block_->B_CC(LOOKUP_MISS);
++            }
+         } else {
+             offset_reg = emit_address_offset_lookup(host);
+-            to_slow = big_block_->B_CC(LOOKUP_MISS);
++            if (!fault_tlb) {
++                to_slow = big_block_->B_CC(LOOKUP_MISS);
++            }
+ 
+             big_block_->UBFX(ALWAYS_SCRATCH2, host, 0, CPAGE_BITS);
+             big_block_->CMPI2R(ALWAYS_SCRATCH2, CPAGE_SIZE - size, ALWAYS_SCRATCH1);
+@@ -1304,6 +1346,14 @@ namespace eka2l1::arm::r12l1 {
+         }
+ 
+         big_block_->ADD(host, host, offset_reg);
++
++        // With the fault TLB a miss's guard word takes the host address to TLB_GUARD_LOW or above (the slow path takes
++        // the word off again)
++        if (fault_tlb) {
++            big_block_->CMPI2R(host, TLB_GUARD_LOW, ALWAYS_SCRATCH1);
++            to_slow = big_block_->B_CC(common::CC_HS);
++        }
++
+         reg_supplier_.done_scratching_this(offset_reg);
+ 
+         // The state the out-of-line path starts from (host there still holds the guest address)
+@@ -1353,9 +1403,14 @@ namespace eka2l1::arm::r12l1 {
+         std::uint32_t list_flags = list | (load ? (1 << 16) : 0) | ((skip_base ? base_index : 16) << 17);
+ 
+         const vaddress access_pc = crr_block_->current_address();
+-        far_code_.push_back([this, to_slow, to_slow_across, done, host, pc_value, list_flags, pc_store,
+-                                cache_at_branch, cache_at_done, access_pc]() mutable {
++        far_code_.push_back([this, to_slow, to_slow_across, done, host, offset_reg, fault_tlb, pc_value, list_flags,
++                                pc_store, cache_at_branch, cache_at_done, access_pc]() mutable {
+             big_block_->set_jump_target(to_slow);
++            if (fault_tlb) {
++                // The miss was found once the host address was made: the guest address back
++                big_block_->SUB(host, host, offset_reg);
++            }
++
+             big_block_->set_jump_target(to_slow_across);
+ 
+             // The instruction's PC, for a guest exception the call may raise (R0 is free: always scratch)
+@@ -1757,8 +1812,12 @@ namespace eka2l1::arm::r12l1 {
+             }
+         }
+ 
+-        // As in emit_memory_access_chain: saved for the lookup's compares, unless CPSR_REG holds them already.
+-        if (cpsr_ever_updated_)
++        // As in emit_memory_access_chain: saved for the lookup's compares, unless CPSR_REG holds them already. With the
++        // fault TLB the access compares nothing: the host flags keep the guest's across it, and its slow path keeps
++        // them across its call. A load of PC saves them all the same: the write to PC tests the address's low bit
++        // (emit_pc_write_exchange) before it would.
++        const bool fault_tlb = big_block_->fault_tlb();
++        if (cpsr_ever_updated_ && (!fault_tlb || (read && (target == common::armgen::R15))))
+             emit_cpsr_update_nzcvq();
+ 
+         if (!writeback) {
+@@ -1933,7 +1992,14 @@ namespace eka2l1::arm::r12l1 {
+             }
+         }
+ 
+-        const common::armgen::fixup_branch to_slow_path = big_block_->B_CC(LOOKUP_MISS);
++        // A miss: a branch to the slow path, or with the fault TLB a fault at the access itself, after which the fault
++        // handler goes on at the slow path (registered below). For a 64-bit access, the first load or store faults.
++        common::armgen::fixup_branch to_slow_path;
++        if (!fault_tlb) {
++            to_slow_path = big_block_->B_CC(LOOKUP_MISS);
++        }
++
++        const std::uint8_t *access_host = big_block_->get_code_pointer();
+ 
+         if (read) {
+             switch (bit_count) {
+@@ -1961,6 +2027,7 @@ namespace eka2l1::arm::r12l1 {
+             // So it's just better to use two LDRs, our register mapping maybe nuts
+             case 64:
+                 big_block_->ADD(host_offset_reg, host_offset_reg, base_mapped);
++                access_host = big_block_->get_code_pointer();
+                 big_block_->LDR(target_mapped, host_offset_reg, 0, true, true, false);
+                 big_block_->LDR(target_mapped_2, host_offset_reg, 4, true, true, false);
+                 break;
+@@ -1987,6 +2054,7 @@ namespace eka2l1::arm::r12l1 {
+             // So it's just better to use two LDRs, our register mapping maybe nuts
+             case 64:
+                 big_block_->ADD(host_offset_reg, host_offset_reg, base_mapped);
++                access_host = big_block_->get_code_pointer();
+                 big_block_->STR(target_mapped, host_offset_reg, 0, true, true, false);
+                 big_block_->STR(target_mapped_2, host_offset_reg, 4, true, true, false);
+                 break;
+@@ -2002,8 +2070,16 @@ namespace eka2l1::arm::r12l1 {
+         const std::uint8_t *slow_path_return = big_block_->get_code_pointer();
+         const vaddress access_pc = crr_block_->current_address();
+         far_code_.push_back([this, to_slow_path, slow_path_return, read, bit_count, is_signed, base_mapped,
+-                                target_mapped, target_mapped_2, access_pc]() {
+-            big_block_->set_jump_target(to_slow_path);
++                                target_mapped, target_mapped_2, access_pc, access_host, fault_tlb]() {
++            if (fault_tlb) {
++                // Reached from the fault handler. The host flags may hold the guest's, which the call would overwrite:
++                // kept in the core state meanwhile (through R14, which holds the miss's word, of no use)
++                big_block_->register_fault_target(access_host, big_block_->get_code_pointer());
++                big_block_->MRS(ALWAYS_SCRATCH2);
++                big_block_->STR(ALWAYS_SCRATCH2, CORE_STATE_REG, offsetof(core_state, host_flags_));
++            } else {
++                big_block_->set_jump_target(to_slow_path);
++            }
+ 
+             // The access's PC, for a guest exception the call may raise: through R0 (always scratch), or, with the
+             // address in R0, through ALWAYS_SCRATCH2 (the host offset's, of no use here)
+@@ -2137,6 +2213,11 @@ namespace eka2l1::arm::r12l1 {
+                 }
+             }
+ 
++            if (fault_tlb) {
++                big_block_->LDR(ALWAYS_SCRATCH1, CORE_STATE_REG, offsetof(core_state, host_flags_));
++                big_block_->_MSR(true, true, ALWAYS_SCRATCH1);
++            }
++
+             big_block_->B(slow_path_return);
+         });
+ 
+@@ -2148,8 +2229,10 @@ namespace eka2l1::arm::r12l1 {
+         // Unless (in ARM code) nothing reads them before an instruction sets them all anew, or the block ends: should
+         // it end before, the next block starts by restoring them from CPSR_REG; and a stretch of another condition
+         // first puts them back (open_region). The accesses in between read none: another one's lookup overwrites them
+-        // again, a stack run's access leaves them alone.
+-        emit_cpsr_restore_if_read();
++        // again, a stack run's access leaves them alone. With the fault TLB nothing overwrote them.
++        if (!fault_tlb) {
++            emit_cpsr_restore_if_read();
++        }
+ 
+         bool block_cont = true;
+ 

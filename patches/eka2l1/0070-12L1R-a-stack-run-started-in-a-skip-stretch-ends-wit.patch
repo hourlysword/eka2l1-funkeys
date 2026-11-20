@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Mon, 16 Nov 2026 00:43:56 -0500
+Subject: [PATCH] 12L1R: a stack run started in a skip stretch ends with it
+
+A stack run analysed from an access in a skip stretch went on past the
+stretch's end, to the analysis's limits. The run's prologue is on the
+stretch's path only, so the run ends where the paths meet (close_region), and
+no other run could start before the end the analysis had reached: the stack
+accesses after the stretch each took the TLB's way, a lookup, where they had
+been one load or store. In the 3D room's hottest loop that was a dozen
+accesses a pixel. A run started in a skip stretch now ends with it, and the
+next run starts after it.
+
+The branches suite's ARM programs hold stack accesses a third of the time,
+SP in the data window as in the stack suite: stack runs among branches.
+---
+ src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp | 15 ++++++++++-----
+ src/emu/cpu/src/12l1r/visit_session.cpp        |  6 ++++++
+ 2 files changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp b/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
+index a5d7f282a..9e7d66ccd 100755
+--- a/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
++++ b/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
+@@ -756,14 +756,19 @@ namespace {
+     // words after an unconditional branch, which jumps over them. Every branch goes forward (a call comes back to the
+     // instruction after it), so each program ends at its last instruction, b . . 12L1R goes on past a conditional
+     // branch's way not taken, makes the instructions a short one skips a conditional stretch, and follows a short
+-    // unconditional one within the block: the branches here land everywhere in and around those stretches.
++    // unconditional one within the block: the branches here land everywhere in and around those stretches. A third of
++    // the ARM programs hold stack accesses too (SP in the data window, as the stack suite's): stack runs among them.
+     program gen_branch_program(rng &r) {
+         program p;
+         p.thumb = r.flip();
+-        p.kind = p.thumb ? "thumb-branch" : "arm-branch";
+-        reserved_mask = 0;
++        const bool stack = !p.thumb && (r.range(3) == 0);
++        p.kind = p.thumb ? "thumb-branch" : (stack ? "arm-branch-stack" : "arm-branch");
++        reserved_mask = stack ? (1u << 13) : 0;
+         cond_percent = p.thumb ? 0 : r.range(25);
+         set_common_init(p, r);
++        if (stack) {
++            p.init[13] = STACK_PTR;
++        }
+ 
+         enum slot_kind { PLAIN, COMPARE, BCOND, BRANCH, CALL, DATA, END };
+         struct slot {
+@@ -821,7 +826,7 @@ namespace {
+             one.at = offset;
+             switch (one.kind) {
+             case PLAIN:
+-                one.inst = p.thumb ? gen_thumb_inst(r) : gen_arm_inst(r);
++                one.inst = p.thumb ? gen_thumb_inst(r) : (stack ? gen_arm_stack_inst(r) : gen_arm_inst(r));
+                 break;
+             case COMPARE:
+                 if (p.thumb) {
+@@ -845,7 +850,7 @@ namespace {
+         std::uint32_t func_count = 0;
+         std::vector<std::uint32_t> func;
+         if (calls) {
+-            reserved_mask = 1u << 14;
++            reserved_mask = (1u << 14) | (stack ? (1u << 13) : 0);
+             for (std::uint32_t i = 1 + r.range(4); i > 0; i--, func_count++) {
+                 func.push_back(p.thumb ? gen_thumb_inst(r) : gen_arm_inst(r));
+             }
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index 8301b288d..5013d06b3 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -1093,6 +1093,12 @@ namespace eka2l1::arm::r12l1 {
+                 break;
+             }
+ 
++            // A run started in a skip stretch ends with it: its prologue is on the stretch's path only (and where the
++            // paths meet, another run may start)
++            if ((i != 0) && skip_end_ && (addr >= skip_end_)) {
++                break;
++            }
++
+             const stack_step_info step = classify_for_stack_run(inst);
+             if ((step.kind == stack_step::stop) || ((i == 0) && (step.kind != stack_step::access))) {
+                 break;

@@ -1,0 +1,357 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Sun, 15 Nov 2026 23:49:01 -0500
+Subject: [PATCH] 12L1R: short skips made conditional stretches
+
+A conditional branch forward over at most 16 instructions now makes them a
+conditional stretch: the branch is the stretch's skip branch, the skipped
+instructions run on the stretch's path, and both paths meet at the branch's
+target in one state (close_region, as after ARM's conditional instructions)
+before the block goes on. Thumb code, which has no conditional instructions
+but branches, skips one or two instructions this way all the time.
+
+The skipped instructions are scanned first. Allowed: instructions under no
+condition, conditional branches to the stretch's end or past it (side exits
+from the stretch's path), and a last way out (a branch, a call, a BX, a load
+or move of PC), after which nothing more is looked at: the stretch's path
+leaves the block there, and the block goes on at the stretch's end for the
+path that skipped it. A jump to the stretch's end is followed. Anything else
+(another condition, an SVC, an instruction not known), and the branch is a
+side exit.
+
+EKA2L1_12L1R_IF_CONVERT=0: such a branch is a side exit like the others.
+---
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |  18 ++
+ src/emu/cpu/src/12l1r/block_gen.cpp           |   2 +-
+ src/emu/cpu/src/12l1r/translate/branch.cpp    |  20 ++
+ src/emu/cpu/src/12l1r/visit_session.cpp       | 202 +++++++++++++++++-
+ 4 files changed, 240 insertions(+), 2 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index d1fcb0214..6c180712e 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -108,6 +108,13 @@ namespace eka2l1::arm::r12l1 {
+         // Where the block goes on after the instruction being translated, when not at the next (a jump followed)
+         vaddress jump_to_ = 0;
+ 
++        // The skip stretch being translated: the target of the branch it is made of, where its paths meet (0: none).
++        // Its instructions are the stretch's whatever their condition (condition_passed). The next one, opened once
++        // its branch is counted.
++        vaddress skip_end_ = 0;
++        vaddress pending_skip_end_ = 0;
++        common::cc_flags pending_skip_cc_ = common::CC_AL;
++
+         bool exit_flags_live(const vaddress target);
+ 
+         // The guest instruction being translated, for the register cache (begin_instruction), and the block's ARM code
+@@ -210,6 +217,17 @@ namespace eka2l1::arm::r12l1 {
+         // its guest range covering the bytes jumped over. False if the block ends at the branch as before (too far, the
+         // block too big, the target unreadable; EKA2L1_12L1R_FOLLOW_JUMPS=0).
+         bool follow_jump(const vaddress target);
++
++        // A conditional branch forward over a few instructions that can be a conditional stretch (the instructions it
++        // skips scanned), which begin_skip_stretch then makes it: the branch its skip branch, opened once it is counted
++        // (after_instruction), the stretch's path and the path that skipped it meeting at its target
++        bool skip_stretch_allowed(const vaddress target);
++        void begin_skip_stretch(common::cc_flags cc, const vaddress target);
++
++        // After each instruction (the translation loop): whether the block goes on. A skip stretch opens once its
++        // branch is counted, and ends where its paths meet; should its path end the block (a way out among the
++        // skipped instructions), the block goes on at the stretch's end all the same, for the path that skipped it.
++        bool after_instruction(const bool should_continue);
+         void emit_return_to_dispatch(const bool fast_hint = false, const bool save_cpsr = true);
+         void emit_pc_write_exchange(common::armgen::arm_reg reg);
+         void emit_pc_write(common::armgen::arm_reg reg);
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index 426fa4f22..3bfecb6a3 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -1155,7 +1155,7 @@ namespace eka2l1::arm::r12l1 {
+             }
+ 
+             visitor->cycle_next(inst_size);
+-        } while (should_continue && visitor->may_continue());
++        } while (visitor->after_instruction(should_continue) && visitor->may_continue());
+ 
+         visitor->finalize();
+ 
+diff --git a/src/emu/cpu/src/12l1r/translate/branch.cpp b/src/emu/cpu/src/12l1r/translate/branch.cpp
+index 95f46a61b..f2fe57ac0 100644
+--- a/src/emu/cpu/src/12l1r/translate/branch.cpp
++++ b/src/emu/cpu/src/12l1r/translate/branch.cpp
+@@ -31,6 +31,16 @@ namespace eka2l1::arm::r12l1 {
+         const std::int32_t move_amount = static_cast<std::int32_t>(common::sign_extended<26, std::uint32_t>(imm24 << 2));
+         const vaddress addr_to_jump = crr_block_->current_address() + move_amount + 8;
+ 
++        // Under a condition, over a few instructions: they become a conditional stretch, the branch its skip
++        if ((cond != common::CC_AL) && skip_stretch_allowed(addr_to_jump)) {
++            if (!condition_passed(common::CC_AL)) {
++                return false;
++            }
++
++            begin_skip_stretch(cond, addr_to_jump);
++            return true;
++        }
++
+         // Under a condition, to code further on: the way taken leaves out of line, the block goes on past it
+         if ((cond != common::CC_AL) && side_exit_allowed(addr_to_jump)) {
+             if (!condition_passed(common::CC_AL)) {
+@@ -217,6 +227,16 @@ namespace eka2l1::arm::r12l1 {
+         const std::int32_t move_amount = static_cast<std::int32_t>(common::sign_extended<9, std::uint32_t>(imm8 << 1));
+         const vaddress addr_to_jump = crr_block_->current_address() + move_amount + 4;
+ 
++        // Over a few instructions: they become a conditional stretch, the branch its skip
++        if (skip_stretch_allowed(addr_to_jump)) {
++            if (!condition_passed(common::CC_AL)) {
++                return false;
++            }
++
++            begin_skip_stretch(cond, addr_to_jump);
++            return true;
++        }
++
+         // To code further on: the way taken leaves out of line, the block goes on past it
+         if (side_exit_allowed(addr_to_jump)) {
+             if (!condition_passed(common::CC_AL)) {
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index 493904789..8301b288d 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -163,6 +163,19 @@ namespace eka2l1::arm::r12l1 {
+         return enabled;
+     }
+ 
++    // EKA2L1_12L1R_IF_CONVERT=0: a conditional branch over a few instructions is a side exit like any other, not a
++    // conditional stretch's skip (measurements)
++    static bool skip_stretches_enabled() {
++        static const bool enabled = []() {
++            const char *value = std::getenv("EKA2L1_12L1R_IF_CONVERT");
++            return !value || (value[0] != '0');
++        }();
++        return enabled;
++    }
++
++    // The most instructions a skip stretch holds (16 bits each in Thumb code, 32 in ARM)
++    static constexpr std::uint32_t SKIP_STRETCH_MAX = 16;
++
+     // EKA2L1_12L1R_WRITE_ONLY=0: a guest register an instruction writes whole is loaded first all the same, as before
+     // (measurements)
+     static bool write_only_enabled() {
+@@ -677,6 +690,27 @@ namespace eka2l1::arm::r12l1 {
+     // the core state. Before, any change of condition ended the block: each conditional instruction cost a block's
+     // exit and entry, the guest registers stored and loaded again around it.
+     bool visit_session::condition_passed(common::cc_flags cc, const bool force_end_last) {
++        // In a skip stretch the instructions are the stretch's (the scan let in only ones under no condition, and
++        // conditional branches out, which come here under none). A way out among them (force_end_last) leaves the
++        // stretch's path: the stretch goes on for the path that skipped it.
++        if (skip_end_) {
++            if (cc != common::CC_AL) {
++                LOG_ERROR(CPU_12L1R, "A conditional instruction in a skip stretch at 0x{:X}",
++                    crr_block_->current_address());
++            }
++
++            if (force_end_last) {
++                reg_supplier_.flush_all();
++                float_marker_.sync_state();
++
++                if (cpsr_ever_updated_ && !defer_exit_flags_) {
++                    emit_cpsr_update_nzcvq();
++                }
++            }
++
++            return true;
++        }
++
+         if (flag_ != common::CC_NV) {
+             const bool same_stretch = (cc == flag_) && !(cond_modified_ && (flag_ != common::CC_AL));
+             if (same_stretch && !force_end_last) {
+@@ -2806,7 +2840,8 @@ namespace eka2l1::arm::r12l1 {
+     // A block stays within MAX_BLOCK_SIZE bytes of guest code (a range flush looks that far below a range for the
+     // blocks over it): at that size it ends as at any instruction that goes on, by a link to the next
+     bool visit_session::may_continue() const {
+-        return crr_block_->size_ + 4 <= MAX_BLOCK_SIZE;
++        // (A skip stretch is translated to its end: it was let in only if the block's size allowed)
++        return skip_end_ || (crr_block_->size_ + 4 <= MAX_BLOCK_SIZE);
+     }
+ 
+     // Whether a way out to target must save the flags into CPSR_REG: not when the ARM code there sets N, Z, C and V
+@@ -2850,6 +2885,11 @@ namespace eka2l1::arm::r12l1 {
+         const vaddress from = crr_block_->current_address();
+         std::uint32_t word = 0;
+ 
++        // In a skip stretch only to its end, where its paths meet; another target is a way out of the stretch's path
++        if (skip_end_ && (target != skip_end_)) {
++            return false;
++        }
++
+         if (!follow_jumps_enabled() || (target <= from) || (target - from > static_cast<vaddress>(FOLLOW_REACH))
+             || (target - crr_block_->start_address() + 4 > MAX_BLOCK_SIZE)
+             || !big_block_->read_code_word(target & ~3u, word)) {
+@@ -2865,6 +2905,166 @@ namespace eka2l1::arm::r12l1 {
+         return true;
+     }
+ 
++    bool visit_session::skip_stretch_allowed(const vaddress target) {
++        const bool thumb = crr_block_->thumb_;
++        const vaddress branch = crr_block_->current_address();
++        const vaddress first = branch + (thumb ? 2 : 4);
++
++        if (skip_end_ || !skip_stretches_enabled() || one_condition_per_block() || float_marker_.in_use()
++            || fpscr_ever_updated_ || (target <= first) || (target - first > SKIP_STRETCH_MAX * (thumb ? 2 : 4))
++            || (target - crr_block_->start_address() + 4 > MAX_BLOCK_SIZE)) {
++            return false;
++        }
++
++        // A conditional branch among the skipped instructions: a side exit, to the stretch's end or past it
++        auto branch_out = [&](const vaddress at, const vaddress to) {
++            return side_exits_enabled() && (to > at) && (to >= target);
++        };
++
++        // A branch under no condition: to the stretch's end (its path goes on there, the jump followed) or out of the
++        // block, not into the stretch
++        auto jump_ok = [&](const vaddress at, const vaddress to) {
++            return (to <= at) || (to >= target);
++        };
++
++        vaddress at = first;
++        while (at < target) {
++            if (thumb) {
++                std::uint32_t word = 0;
++                if (!big_block_->read_code_word(at & ~3u, word)) {
++                    return false;
++                }
++
++                const std::uint32_t half = (at & 2) ? (word >> 16) : (word & 0xFFFF);
++                if ((half & 0xF800) > 0xE800) {
++                    // 32 bits: a BL or BLX (a call, the stretch path's way out), nothing else
++                    std::uint32_t next = 0;
++                    if (!big_block_->read_code_word((at + 2) & ~3u, next)) {
++                        return false;
++                    }
++
++                    const std::uint32_t low = ((at + 2) & 2) ? (next >> 16) : (next & 0xFFFF);
++                    return ((half & 0xF800) == 0xF000) && (((low & 0xF800) == 0xF800) || ((low & 0xF800) == 0xE800))
++                        && (at + 4 <= target);
++                }
++
++                const std::uint32_t top = half >> 8;
++                if ((top >= 0xD0) && (top <= 0xDD)) {
++                    const std::int32_t offset = static_cast<std::int32_t>(static_cast<std::int8_t>(half & 0xFF)) * 2;
++                    if (!branch_out(at, at + 4 + offset)) {
++                        return false;
++                    }
++                } else if ((top == 0xDE) || (top == 0xDF) || ((half & 0xF800) == 0xE800)) {
++                    // UDF, SVC, a BLX's second half alone
++                    return false;
++                } else if ((half & 0xF800) == 0xE000) {
++                    const std::int32_t offset = (static_cast<std::int32_t>(half << 21) >> 21) * 2;
++                    return jump_ok(at, at + 4 + offset);
++                } else if ((half & 0xFF00) == 0x4700) {
++                    // BX, BLX
++                    return true;
++                } else if ((half & 0xFC00) == 0x4400) {
++                    // ADD, CMP, MOV of high registers: a write of PC is a way out
++                    const std::uint32_t op = (half >> 8) & 3;
++                    const std::uint32_t rd = ((half >> 4) & 8) | (half & 7);
++                    if ((op != 1) && (rd == 15)) {
++                        return true;
++                    }
++                } else if ((half & 0xF000) == 0xB000) {
++                    // ADD and SUB of SP, PUSH, POP; POP of PC a way out; nothing else of that space
++                    if ((half & 0xFF00) == 0xBD00) {
++                        return true;
++                    }
++
++                    if (((half & 0xFF00) != 0xB000) && ((half & 0xFE00) != 0xB400) && ((half & 0xFF00) != 0xBC00)) {
++                        return false;
++                    }
++                }
++
++                at += 2;
++                continue;
++            }
++
++            std::uint32_t inst = 0;
++            if (!big_block_->read_code_word(at, inst) || ((inst >> 28) == 0xF)) {
++                return false;
++            }
++
++            if (((inst >> 25) & 0b111) == 0b101) {
++                const vaddress to = at + 8 + static_cast<std::uint32_t>(static_cast<std::int32_t>(inst << 8) >> 6);
++                const bool link = (inst & (1 << 24)) != 0;
++
++                if ((inst >> 28) != 0xE) {
++                    if (link || !branch_out(at, to)) {
++                        return false;
++                    }
++
++                    at += 4;
++                    continue;
++                }
++
++                return link || jump_ok(at, to);
++            }
++
++            const arm_reg_usage usage = decode_arm_reg_usage(inst);
++            if (!usage.known || usage.conditional || ((inst & 0x0F000000) == 0x0F000000)) {
++                return false;
++            }
++
++            if (usage.ends_block) {
++                // BX, BLX, a write of PC: the stretch path's way out
++                return true;
++            }
++
++            at += 4;
++        }
++
++        return at == target;
++    }
++
++    void visit_session::begin_skip_stretch(common::cc_flags cc, const vaddress target) {
++        pending_skip_end_ = target;
++        pending_skip_cc_ = cc;
++    }
++
++    bool visit_session::after_instruction(const bool should_continue) {
++        bool goes_on = should_continue;
++
++        if (skip_end_) {
++            if (!should_continue) {
++                // The stretch's path left the block, or ended it (then by a link to its next instruction): the
++                // path that skipped the stretch goes on at its end, the instructions in between not translated
++                if (!region_exited_) {
++                    emit_direct_link(crr_block_->current_address());
++                }
++
++                crr_block_->size_ = skip_end_ - crr_block_->start_address();
++                skip_end_ = 0;
++                close_region();
++                goes_on = true;
++            } else if (crr_block_->current_address() >= skip_end_) {
++                // The stretch's end: its path meets the path that skipped it
++                if (crr_block_->current_address() != skip_end_) {
++                    LOG_ERROR(CPU_12L1R, "A skip stretch overrun at 0x{:X}", crr_block_->current_address());
++                }
++
++                skip_end_ = 0;
++                close_region();
++            }
++        }
++
++        // A short branch's skip, the branch counted: the instructions up to its target a stretch, run when it is not
++        // taken (the stretch's skip branch is the guest's, on its condition)
++        if (pending_skip_end_) {
++            skip_end_ = pending_skip_end_;
++            pending_skip_end_ = 0;
++            close_region();
++            open_region(common::invert_cond(pending_skip_cc_));
++        }
++
++        return goes_on;
++    }
++
+     bool visit_session::side_exit_allowed(const vaddress target) const {
+         // Not with VFP state held: the ways out of a block's middle don't track it
+         return side_exits_enabled() && (target > crr_block_->current_address()) && !float_marker_.in_use()

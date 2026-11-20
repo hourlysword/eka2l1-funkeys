@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Thu, 29 Oct 2026 03:23:01 -0400
+Subject: [PATCH] FunKey frontend: no sleep at each clock read, fewer swapchain
+ clears
+
+EKA2L1's compatibility table has some N-Gage games sleep at every read of
+the clock (time-delay: 1 ms for Game A), so that on a fast host a game that
+waits for its next frame by reading the clock idles instead of spinning. On
+the FunKey the games run behind their own pace and never wait: each sleep
+was time lost, the console idle (12% of the time outdoors) and a timer event
+to wake the game. The frontend sets the delay to 0 when it launches a game;
+EKA2L1_TIME_DELAY=keep keeps it. The pictures stay byte for byte the same.
+
+The swapchain is no longer cleared at every frame: only when the picture
+leaves some of it uncovered and is not where the last one was (it keeps its
+pixels between frames, so the borders are black already). The screen watch
+behind the scripted keys stops once they are played, so that measurements
+after them do not include it (3% of a 3D scene).
+
+The console, outdoors: 11.3-11.5 to 12.8-13.1 frames a second with the R9
+patch, idle from 12.3% to 4.5%; 11.4-11.6 without this patch's delay change;
+the first room 10.9-11.3 to 11.9-12.7.
+---
+ src/emu/funkey/include/funkey/state.h |  6 +++++
+ src/emu/funkey/src/main.cpp           |  6 +++++
+ src/emu/funkey/src/state.cpp          | 33 +++++++++++++++++++++++++--
+ 3 files changed, 43 insertions(+), 2 deletions(-)
+
+diff --git a/src/emu/funkey/include/funkey/state.h b/src/emu/funkey/include/funkey/state.h
+index eb47cb032..493670ab4 100644
+--- a/src/emu/funkey/include/funkey/state.h
++++ b/src/emu/funkey/include/funkey/state.h
+@@ -30,6 +30,7 @@
+ #include <vector>
+ 
+ #include <common/sync.h>
++#include <common/vecx.h>
+ #include <config/app_settings.h>
+ #include <config/config.h>
+ #include <system/epoc.h>
+@@ -143,6 +144,11 @@ namespace eka2l1::funkey {
+         std::thread os_thread;
+         std::thread graphics_thread;
+ 
++        // Where the last frame's picture went in the swapchain (draw: the borders around it need no clear again)
++        eka2l1::rect last_picture_;
++        int last_picture_rotation_ = 0;
++        bool last_picture_valid_ = false;
++
+         // Paused for the menu: the OS thread waits on pause_cv.
+         std::atomic<bool> emulation_paused{ false };
+         std::mutex pause_lock;
+diff --git a/src/emu/funkey/src/main.cpp b/src/emu/funkey/src/main.cpp
+index 80fa6869e..86122dbd8 100644
+--- a/src/emu/funkey/src/main.cpp
++++ b/src/emu/funkey/src/main.cpp
+@@ -709,6 +709,12 @@ int main(int argc, char **argv) {
+             }
+         }
+ 
++        // The screen watch only serves the scripted keys: once they are played, frames are no longer copied and
++        // compared (it cost about 3% of a 3D scene, which measurements after the keys should not include)
++        if (state.watch_screen && (next_key >= state.opts.keys.size())) {
++            state.watch_screen = false;
++        }
++
+         if (next_key < state.opts.keys.size()) {
+             const eka2l1::funkey::scripted_key &sk = state.opts.keys[next_key];
+             const std::uint64_t frames = state.frames_presented;
+diff --git a/src/emu/funkey/src/state.cpp b/src/emu/funkey/src/state.cpp
+index ea369ea96..07a15b2c9 100644
+--- a/src/emu/funkey/src/state.cpp
++++ b/src/emu/funkey/src/state.cpp
+@@ -371,8 +371,9 @@ namespace eka2l1::funkey {
+         builder.set_feature(drivers::graphics_feature::stencil_test, false);
+         builder.set_viewport(viewport);
+ 
+-        builder.clear({ 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f }, drivers::draw_buffer_bit_color_buffer);
+-
++        // The swapchain is cleared only when the picture leaves some of it uncovered and is not where the last one
++        // was: the swapchain keeps its pixels between frames, so the borders are black already (a clear is a write
++        // of the whole 240x240 at every frame).
+         if (scr) {
+             const epoc::config::screen_mode &mode = scr->current_mode();
+             const eka2l1::vec2 size = mode.size;
+@@ -420,6 +421,19 @@ namespace eka2l1::funkey {
+             dest.top = eka2l1::vec2(x, y);
+             dest.size = eka2l1::vec2(width, height);
+ 
++            const bool covers_all = (scr->ui_rotation == 0) && (x <= 0) && (y <= 0) && (width >= swapchain_size.x)
++                && (height >= swapchain_size.y);
++            const bool same_place = last_picture_valid_ && (last_picture_.top == dest.top)
++                && (last_picture_.size == dest.size) && (last_picture_rotation_ == scr->ui_rotation);
++
++            last_picture_ = dest;
++            last_picture_rotation_ = scr->ui_rotation;
++            last_picture_valid_ = true;
++
++            if (!covers_all && !same_place) {
++                builder.clear({ 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f }, drivers::draw_buffer_bit_color_buffer);
++            }
++
+             drivers::advance_draw_pos_around_origin(dest, scr->ui_rotation);
+ 
+             if (scr->ui_rotation % 180 != 0) {
+@@ -433,6 +447,9 @@ namespace eka2l1::funkey {
+             builder.set_texture_filter(scr->screen_texture, true, filter);
+             builder.set_texture_filter(scr->screen_texture, false, filter);
+             builder.draw_bitmap(scr->screen_texture, 0, dest, src, eka2l1::vec2(0, 0), static_cast<float>(scr->ui_rotation), 0);
++        } else {
++            builder.clear({ 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f }, drivers::draw_buffer_bit_color_buffer);
++            last_picture_valid_ = false;
+         }
+ 
+         builder.load_backup_state();
+@@ -581,6 +598,18 @@ namespace eka2l1::funkey {
+             return false;
+         }
+ 
++        // EKA2L1's compatibility table has some N-Gage games sleep at every read of the clock (time-delay; Game A
++        // 1 ms), so that on a fast host a game that waits for its next frame by reading the clock idles instead of
++        // spinning. On the FunKey the games run behind their own pace and never wait: each of those sleeps was time
++        // lost (the console idle) and a timer event to wake the game. Off, unless EKA2L1_TIME_DELAY=keep.
++        const char *time_delay = std::getenv("EKA2L1_TIME_DELAY");
++        config::app_setting *setting = app_settings ? app_settings->get_setting(uid) : nullptr;
++
++        if (setting && setting->time_delay && !(time_delay && (std::string(time_delay) == "keep"))) {
++            LOG_INFO(FRONTEND_CMDLINE, "The compatibility table's sleep of {} us at each clock read: off", setting->time_delay);
++            setting->time_delay = 0;
++        }
++
+         kernel_system *kern = symsys->get_kernel_system();
+         epoc::apa::command_line cmdline;
+ 

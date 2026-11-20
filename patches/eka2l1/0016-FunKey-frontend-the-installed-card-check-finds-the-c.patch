@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Tue, 27 Oct 2026 08:24:40 -0400
+Subject: [PATCH] FunKey: frontend: the installed-card check finds the card's
+ folders
+
+The check that skips copying a game card already on E: never matched,
+so every start copied the whole card again: 23 MB for Game A, onto
+the FunKey's SD card. Two reasons:
+
+- Its directory iterator had detail off, and next_entry() fills in the
+  entry type only with detail on: every folder of the card was skipped
+  as not a directory.
+- It compared the registered application's path with
+  "\system\apps\<folder>\", and that path is built with add_path(),
+  which joins with '/' on Linux ("E:\system\apps\GAME/GAME.app").
+
+The iterator now has detail on, and the path's separators are made one
+before comparing.
+---
+ src/emu/funkey/src/state.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/emu/funkey/src/state.cpp b/src/emu/funkey/src/state.cpp
+index 254780bb9..6e446e62b 100755
+--- a/src/emu/funkey/src/state.cpp
++++ b/src/emu/funkey/src/state.cpp
+@@ -36,6 +36,7 @@
+ #include <funkey/fkos.h>
+ 
+ #include <cstdio>
++#include <algorithm>
+ #include <chrono>
+ #include <cstdlib>
+ #include <drivers/graphics/backend/soft/graphics_soft.h>
+@@ -545,8 +546,13 @@ namespace eka2l1::funkey {
+         if (common::is_dir(path)) {
+             apa_app_registry mounted;
+             if (symsys->get_ngage_game_info_mounted(mounted)) {
+-                const std::string registered = common::lowercase_string(common::ucs2_to_utf8(mounted.mandatory_info.app_path.to_std_string(nullptr)));
++                // The path is joined with the host's separator in places ("E:\system\apps\GAME/GAME.app" on Linux).
++                std::string registered = common::lowercase_string(common::ucs2_to_utf8(mounted.mandatory_info.app_path.to_std_string(nullptr)));
++                std::replace(registered.begin(), registered.end(), '/', '\\');
+                 auto apps = common::make_directory_iterator(eka2l1::add_path(path, "system/apps"), "");
++                if (apps) {
++                    apps->detail = true; // or next_entry() leaves the entry type unset
++                }
+                 common::dir_entry entry;
+                 while (apps && (apps->next_entry(entry) == 0)) {
+                     if ((entry.type != common::file_type::FILE_DIRECTORY) || (entry.name == ".") || (entry.name == "..")) {

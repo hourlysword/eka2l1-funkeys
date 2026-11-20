@@ -1,0 +1,369 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Mon, 26 Oct 2026 23:57:39 -0400
+Subject: [PATCH] Drivers: a null audio driver, for runs without a sound device
+
+Output streams of the null driver pull samples from their callback at
+the stream's rate on a thread of their own and discard them, so that
+guest audio clients see time pass, positions advance and buffers drain
+as they would with a device; a short callback ends the stream and fires
+the drained callback. Input streams are not provided.
+
+For headless runs (tests, emulation under QEMU) and as the fallback a
+frontend can take when the host device cannot be opened: a guest that
+opens an audio stream with no driver at all dereferences null in the
+DSP stream (seen with Game A under QEMU with --no-audio).
+---
+ src/emu/drivers/CMakeLists.txt                |   2 +
+ src/emu/drivers/include/drivers/audio/audio.h |   4 +-
+ .../drivers/audio/backend/null/audio_null.h   |  83 ++++++++++
+ src/emu/drivers/src/audio/audio.cpp           |   4 +
+ .../src/audio/backend/null/audio_null.cpp     | 156 ++++++++++++++++++
+ src/emu/funkey/src/state.cpp                  |  19 ++-
+ 6 files changed, 260 insertions(+), 8 deletions(-)
+ create mode 100755 src/emu/drivers/include/drivers/audio/backend/null/audio_null.h
+ create mode 100755 src/emu/drivers/src/audio/backend/null/audio_null.cpp
+
+diff --git a/src/emu/drivers/CMakeLists.txt b/src/emu/drivers/CMakeLists.txt
+index 99301ee63..f790837bc 100644
+--- a/src/emu/drivers/CMakeLists.txt
++++ b/src/emu/drivers/CMakeLists.txt
+@@ -90,6 +90,7 @@ add_library(drivers
+         include/drivers/audio/player.h
+         include/drivers/audio/stream.h
+         include/drivers/audio/backend/minibae/player_minibae.h
++        include/drivers/audio/backend/null/audio_null.h
+         include/drivers/audio/backend/tinysoundfont/player_tsf.h
+         include/drivers/audio/backend/dsp_shared.h
+         include/drivers/audio/backend/player_shared.h
+@@ -117,6 +118,7 @@ add_library(drivers
+         src/audio/player.cpp
+         src/audio/stream.cpp
+         src/audio/backend/minibae/player_minibae.cpp
++        src/audio/backend/null/audio_null.cpp
+         src/audio/backend/tinysoundfont/player_tsf.cpp
+         src/audio/backend/bae_platimpl.cpp
+         src/audio/backend/dsp_shared.cpp
+diff --git a/src/emu/drivers/include/drivers/audio/audio.h b/src/emu/drivers/include/drivers/audio/audio.h
+index a8f168a84..d87e72d84 100644
+--- a/src/emu/drivers/include/drivers/audio/audio.h
++++ b/src/emu/drivers/include/drivers/audio/audio.h
+@@ -115,7 +115,9 @@ namespace eka2l1::drivers {
+     };
+ 
+     enum class audio_driver_backend {
+-        cubeb
++        cubeb,
++        // No device: streams play into the void at their rate (headless runs, a fallback when the device fails).
++        null
+     };
+ 
+     using audio_driver_instance = std::unique_ptr<audio_driver>;
+diff --git a/src/emu/drivers/include/drivers/audio/backend/null/audio_null.h b/src/emu/drivers/include/drivers/audio/backend/null/audio_null.h
+new file mode 100755
+index 000000000..f804f22fc
+--- /dev/null
++++ b/src/emu/drivers/include/drivers/audio/backend/null/audio_null.h
+@@ -0,0 +1,83 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <drivers/audio/audio.h>
++#include <drivers/audio/stream.h>
++
++#include <atomic>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++namespace eka2l1::drivers {
++    /**
++     * An audio driver with no sound device: for headless runs (tests, emulation under QEMU) and as the fallback
++     * when the host's device cannot be opened. Output streams pull samples from their callback at the stream's
++     * sample rate on a thread of their own and discard them, so that guest audio clients see time pass and
++     * buffers drain as they would with a device.
++     */
++    struct null_audio_output_stream : public audio_output_stream {
++    private:
++        data_callback callback_;
++        std::thread thread_;
++        std::mutex lock_;
++        std::atomic<bool> running_;
++        std::atomic<bool> pausing_;
++        std::atomic<std::uint64_t> frames_played_;
++        float volume_;
++
++        void loop();
++
++    public:
++        explicit null_audio_output_stream(audio_driver *driver, const std::uint32_t sample_rate, const std::uint8_t channels,
++            data_callback callback);
++        ~null_audio_output_stream() override;
++
++        bool start() override;
++        bool stop() override;
++        void pause() override;
++
++        bool is_playing() override;
++        bool is_pausing() override;
++
++        bool set_volume(const float volume) override;
++        float get_volume() const override;
++
++        bool current_frame_position(std::uint64_t *pos) override;
++    };
++
++    struct null_audio_driver : public audio_driver {
++    public:
++        explicit null_audio_driver(const std::uint32_t initial_master_volume = 100, const player_type preferred_midi_backend = player_type_tsf);
++        ~null_audio_driver() override = default;
++
++        std::unique_ptr<audio_output_stream> new_output_stream(const std::uint32_t sample_rate,
++            const std::uint8_t channels, data_callback callback) override;
++
++        std::unique_ptr<audio_input_stream> new_input_stream(const std::uint32_t sample_rate,
++            const std::uint8_t channels, data_callback callback) override;
++
++        std::uint32_t native_sample_rate() override;
++    };
++}
+diff --git a/src/emu/drivers/src/audio/audio.cpp b/src/emu/drivers/src/audio/audio.cpp
+index 89b16c304..a3b77389e 100644
+--- a/src/emu/drivers/src/audio/audio.cpp
++++ b/src/emu/drivers/src/audio/audio.cpp
+@@ -25,6 +25,7 @@
+ #include <drivers/audio/backend/audiounit_ios/audio_audiounit_ios.h>
+ #else
+ #include <drivers/audio/backend/cubeb/audio_cubeb.h>
++#include <drivers/audio/backend/null/audio_null.h>
+ #endif
+ 
+ #if EKA2L1_PLATFORM(WIN32)
+@@ -154,6 +155,9 @@ namespace eka2l1::drivers {
+ #endif
+         }
+ 
++        case audio_driver_backend::null:
++            return std::make_unique<null_audio_driver>(initial_master_vol, preferred_midi_backend);
++
+         default:
+             break;
+         }
+diff --git a/src/emu/drivers/src/audio/backend/null/audio_null.cpp b/src/emu/drivers/src/audio/backend/null/audio_null.cpp
+new file mode 100755
+index 000000000..a94de8c92
+--- /dev/null
++++ b/src/emu/drivers/src/audio/backend/null/audio_null.cpp
+@@ -0,0 +1,156 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <drivers/audio/backend/null/audio_null.h>
++
++#include <common/log.h>
++
++#include <chrono>
++
++namespace eka2l1::drivers {
++    // Frames pulled at a time: about 20 ms at 44.1 kHz, a usual device period.
++    static constexpr std::size_t NULL_STREAM_CHUNK_FRAMES = 1024;
++
++    null_audio_output_stream::null_audio_output_stream(audio_driver *driver, const std::uint32_t sample_rate, const std::uint8_t channels,
++        data_callback callback)
++        : audio_output_stream(driver, sample_rate, channels)
++        , callback_(std::move(callback))
++        , running_(false)
++        , pausing_(false)
++        , frames_played_(0)
++        , volume_(1.0f) {
++    }
++
++    null_audio_output_stream::~null_audio_output_stream() {
++        stop();
++    }
++
++    void null_audio_output_stream::loop() {
++        std::vector<std::int16_t> buffer(NULL_STREAM_CHUNK_FRAMES * channels);
++        const auto chunk_time = std::chrono::microseconds(frames_to_microseconds(NULL_STREAM_CHUNK_FRAMES, sample_rate));
++        auto next = std::chrono::steady_clock::now();
++
++        while (running_) {
++            next += chunk_time;
++
++            if (pausing_ || (driver_ && driver_->suspending())) {
++                // Silence plays: the position advances, the callback is left alone, as cubeb's idle path does.
++                frames_played_ += NULL_STREAM_CHUNK_FRAMES;
++            } else {
++                std::size_t got = 0;
++                {
++                    const std::lock_guard<std::mutex> guard(lock_);
++                    got = callback_ ? callback_(buffer.data(), NULL_STREAM_CHUNK_FRAMES) : 0;
++                }
++
++                frames_played_ += got;
++
++                if (got < NULL_STREAM_CHUNK_FRAMES) {
++                    // A short callback ends the stream once what it gave has played.
++                    std::this_thread::sleep_for(std::chrono::microseconds(frames_to_microseconds(got, sample_rate)));
++                    running_ = false;
++
++                    if (drained_callback_) {
++                        drained_callback_();
++                    }
++
++                    return;
++                }
++            }
++
++            std::this_thread::sleep_until(next);
++        }
++    }
++
++    bool null_audio_output_stream::start() {
++        if (pausing_) {
++            pausing_ = false;
++            return true;
++        }
++
++        if (running_) {
++            return true;
++        }
++
++        if (thread_.joinable()) {
++            thread_.join();
++        }
++
++        running_ = true;
++        thread_ = std::thread([this]() { loop(); });
++        return true;
++    }
++
++    bool null_audio_output_stream::stop() {
++        running_ = false;
++        pausing_ = false;
++
++        if (thread_.joinable() && (std::this_thread::get_id() != thread_.get_id())) {
++            thread_.join();
++        }
++
++        return true;
++    }
++
++    void null_audio_output_stream::pause() {
++        pausing_ = true;
++    }
++
++    bool null_audio_output_stream::is_playing() {
++        return running_;
++    }
++
++    bool null_audio_output_stream::is_pausing() {
++        return pausing_;
++    }
++
++    bool null_audio_output_stream::set_volume(const float volume) {
++        volume_ = volume;
++        return true;
++    }
++
++    float null_audio_output_stream::get_volume() const {
++        return volume_;
++    }
++
++    bool null_audio_output_stream::current_frame_position(std::uint64_t *pos) {
++        *pos = frames_played_;
++        return true;
++    }
++
++    null_audio_driver::null_audio_driver(const std::uint32_t initial_master_volume, const player_type preferred_midi_backend)
++        : audio_driver(initial_master_volume, preferred_midi_backend) {
++        LOG_INFO(DRIVER_AUD, "Null audio driver: streams play into the void at their own rate");
++    }
++
++    std::unique_ptr<audio_output_stream> null_audio_driver::new_output_stream(const std::uint32_t sample_rate,
++        const std::uint8_t channels, data_callback callback) {
++        return std::make_unique<null_audio_output_stream>(this, sample_rate, channels, callback);
++    }
++
++    std::unique_ptr<audio_input_stream> null_audio_driver::new_input_stream(const std::uint32_t sample_rate,
++        const std::uint8_t channels, data_callback callback) {
++        return nullptr;
++    }
++
++    std::uint32_t null_audio_driver::native_sample_rate() {
++        return 44100;
++    }
++}
+diff --git a/src/emu/funkey/src/state.cpp b/src/emu/funkey/src/state.cpp
+index 8c6ea4d35..9ef8a1a19 100755
+--- a/src/emu/funkey/src/state.cpp
++++ b/src/emu/funkey/src/state.cpp
+@@ -226,18 +226,23 @@ namespace eka2l1::funkey {
+ 
+         symsys->mount(drive_z, drive_media::rom, eka2l1::add_path(conf.storage, "/drives/z/"), io_attrib_internal | io_attrib_write_protected);
+ 
++        // Guest audio clients need a driver whatever happens (a stream that never exists crashes them): the null
++        // driver plays into the void at the right rate when none is wanted or the device cannot be opened.
++        const drivers::player_type player_be = (conf.midi_backend == config::MIDI_BACKEND_MINIBAE) ? drivers::player_type_minibae
++                                                                                                   : drivers::player_type_tsf;
+         if (!opts.no_audio) {
+-            drivers::player_type player_be = (conf.midi_backend == config::MIDI_BACKEND_MINIBAE) ? drivers::player_type_minibae
+-                                                                                                 : drivers::player_type_tsf;
+             audio_driver = drivers::make_audio_driver(drivers::audio_driver_backend::cubeb, conf.audio_master_volume, player_be);
+-            if (audio_driver) {
+-                audio_driver->set_bank_path(drivers::MIDI_BANK_TYPE_HSB, conf.hsb_bank_path);
+-                audio_driver->set_bank_path(drivers::MIDI_BANK_TYPE_SF2, conf.sf2_bank_path);
+-            } else {
+-                LOG_WARN(FRONTEND_CMDLINE, "No audio driver: the emulator runs silent");
++            if (!audio_driver) {
++                LOG_WARN(FRONTEND_CMDLINE, "The audio device could not be opened: the emulator runs silent");
+             }
+         }
+ 
++        if (!audio_driver) {
++            audio_driver = drivers::make_audio_driver(drivers::audio_driver_backend::null, conf.audio_master_volume, player_be);
++        }
++
++        audio_driver->set_bank_path(drivers::MIDI_BANK_TYPE_HSB, conf.hsb_bank_path);
++        audio_driver->set_bank_path(drivers::MIDI_BANK_TYPE_SF2, conf.sf2_bank_path);
+         symsys->set_audio_driver(audio_driver.get());
+ 
+         sensor_driver = drivers::sensor_driver::instantiate();

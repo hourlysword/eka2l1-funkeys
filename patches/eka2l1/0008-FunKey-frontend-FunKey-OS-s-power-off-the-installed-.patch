@@ -1,0 +1,1513 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Tue, 27 Oct 2026 01:20:38 -0400
+Subject: [PATCH] FunKey: frontend: FunKey-OS's power-off, the installed game,
+ late keys
+
+- FunKey-OS integration from my other projects (fkos.c, cpuclock.c, C, as
+  they are): the stop signals and the power-off (SIGUSR1) are blocked
+  in every thread and taken by a thread of their own at real-time
+  priority, which kills FunKey-OS's scheduled power-off at once, starts
+  `powerdown handle`, shows "Shutting down..." and puts the other
+  threads at nice -10; a watchdog powers off by itself 2 s after the
+  signal. The crash handler logs the PC and restores the CPU clock; the
+  SPI controller the display hangs off stays powered while it runs.
+- On a power-off the guest stops (the OS thread ends) and fkos flushes
+  every stdio stream, which the game's files are, syncs and runs
+  `powerdown now`; the system's teardown, which takes seconds, is
+  skipped. On a PC with stand-ins for FunKey-OS's commands: taken over
+  in 5 ms, guest stopped in 366 ms, `powerdown now` 0.75 s after the
+  signal.
+- --game with a card folder whose application is already on E: does
+  not copy it again (the SD card is slow, the copy is the whole game).
+- Without --game or --app (RetroFE's launch) the card installed on E:
+  runs.
+- Input devices are looked for again every 2 s until one is found: the
+  button daemon (or the test VM's stand-in) may come up after us.
+---
+ src/emu/funkey/CMakeLists.txt            |   4 +
+ src/emu/funkey/include/funkey/cpuclock.h |  45 ++
+ src/emu/funkey/include/funkey/fkos.h     | 140 ++++
+ src/emu/funkey/include/funkey/state.h    |   7 +
+ src/emu/funkey/src/cpuclock.c            | 102 +++
+ src/emu/funkey/src/fkos.c                | 891 +++++++++++++++++++++++
+ src/emu/funkey/src/main.cpp              |  91 ++-
+ src/emu/funkey/src/state.cpp             |  37 +
+ 8 files changed, 1294 insertions(+), 23 deletions(-)
+ create mode 100644 src/emu/funkey/include/funkey/cpuclock.h
+ create mode 100644 src/emu/funkey/include/funkey/fkos.h
+ create mode 100644 src/emu/funkey/src/cpuclock.c
+ create mode 100644 src/emu/funkey/src/fkos.c
+
+diff --git a/src/emu/funkey/CMakeLists.txt b/src/emu/funkey/CMakeLists.txt
+index 39170597a..37a0aff71 100755
+--- a/src/emu/funkey/CMakeLists.txt
++++ b/src/emu/funkey/CMakeLists.txt
+@@ -4,10 +4,14 @@
+ # -DEKA2L1_FUNKEY=ON; it also builds on a Linux PC for development (scripts/build.sh host in eka2l1-funkeys).
+ 
+ add_executable(eka2l1_funkey
++        include/funkey/cpuclock.h
+         include/funkey/display.h
++        include/funkey/fkos.h
+         include/funkey/input.h
+         include/funkey/state.h
++        src/cpuclock.c
+         src/display.cpp
++        src/fkos.c
+         src/host_ui.cpp
+         src/input.cpp
+         src/state.cpp
+diff --git a/src/emu/funkey/include/funkey/cpuclock.h b/src/emu/funkey/include/funkey/cpuclock.h
+new file mode 100644
+index 000000000..83402ee9f
+--- /dev/null
++++ b/src/emu/funkey/include/funkey/cpuclock.h
+@@ -0,0 +1,45 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * The CPU clock of the FunKey S (Allwinner V3s), set through its clock
++ * registers (/dev/mem: root only).
++ *
++ * Adapted from my other FunKey S projects, where it has run on the console at
++ * 1296 MHz.
++ *
++ * PLL_CPUX = 24 MHz * N * K / M, with K and M chosen as U-Boot does (K = 2,
++ * M = 1 above 1152 MHz: see pll_factors()). Like
++ * the kernel's clock driver, the CPU runs from the 24 MHz oscillator while the
++ * PLL relocks, and the old setting is restored if it doesn't lock. The voltage
++ * is not changed: 480 to 1296 MHz, the highest operating point of the V3s in
++ * the FunKey kernel (at 1.2 V, like the default 1008 MHz), in steps of 48 MHz.
++ */
++#ifndef FRONTEND_CPUCLOCK_H
++#define FRONTEND_CPUCLOCK_H
++
++#include <stdint.h>
++
++#define FUNKEY_CPU_MHZ_STEP 48
++#define FUNKEY_CPU_MHZ_MIN 480
++#define FUNKEY_CPU_MHZ_MAX 1296
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* The clock registers mapped, or NULL (no /dev/mem, not root). The mapping
++ * stays for the life of the program. */
++volatile uint32_t *funkey_map_clock_registers(void);
++
++/* The CPU clock now, in MHz. */
++unsigned funkey_cpu_mhz(volatile uint32_t *ccu);
++
++/* Set the highest multiple of 48 MHz up to mhz, within 480-1296. Returns 1
++ * when the PLL locked, 0 when it didn't (the old clock is kept). Only register
++ * writes and spinning: safe in a signal handler. */
++int funkey_set_cpu_mhz(volatile uint32_t *ccu, int mhz);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* FRONTEND_CPUCLOCK_H */
+diff --git a/src/emu/funkey/include/funkey/fkos.h b/src/emu/funkey/include/funkey/fkos.h
+new file mode 100644
+index 000000000..c94cf4db0
+--- /dev/null
++++ b/src/emu/funkey/include/funkey/fkos.h
+@@ -0,0 +1,140 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * FunKey-OS integration: signals, power-off, crashes, the CPU clock, the
++ * speaker's amplifier, the screen's notification overlay and the log file.
++ *
++ * Power-off, as FunKey-OS does it (rootfs-overlay/usr/local/sbin/powerdown
++ * and instant_play): the launcher records the running program's PID; the
++ * power button, the lid or a low battery runs `powerdown schedule 0.1`, which
++ * sends SIGUSR1 to that PID and powers off 0.1 s later unless the program
++ * cancels it. A closed lid also cuts the power in hardware 3 s later.
++ *
++ * So the signal is taken by a thread of its own at real-time priority, which
++ * at once kills the scheduled power-off (as `powerdown handle` does, which it
++ * also starts), shows "Shutting down..." and puts the other threads before
++ * FunKey-OS's programs (nice -10); the emulator then captures a state, stops,
++ * cleans up while the core's worker thread writes the state, and calls
++ * fkos_finish_poweroff(), which registers the relaunch with
++ * `instant_play save` (the game resumes at the next boot) and powers off. If
++ * the main thread hasn't got there within 2 s, a watchdog in the signal thread
++ * relaunches and powers off itself: with the state if the core's worker has
++ * written it by then (the main thread may be stuck in the cleanup, e.g. a
++ * sound device that never closes), without it otherwise.
++ *
++ * This design, and the timings above, come from my other FunKey S projects,
++ * where they were measured on the console:
++ * takeover in about 25 ms, `powerdown now` 114 ms after the signal. The nice
++ * value and stopping the emulation once the state is captured are this
++ * port's, measured in the test VM only (docs/porting-plan.md, M1).
++ *
++ * For tests on a PC, these environment variables stand in for FunKey-OS:
++ *   FUNKEY_POWERDOWN      powerdown command (enables the takeover off-console)
++ *   FUNKEY_INSTANT_PLAY   instant_play command
++ *   FUNKEY_NOTIFICATION   file used as the notification overlay
++ *   FUNKEY_VOLUME, FUNKEY_BRIGHTNESS, FUNKEY_AUDIO_AMP  the volume,
++ *                         brightness and audio_amp commands (the menu's)
++ *   FUNKEY_TEST_HANG_ON_POWEROFF  the emulation thread hangs on power-off,
++ *                         before saving (tests the watchdog); `shutdown`: the
++ *                         main thread hangs in the cleanup after the
++ *                         emulation, while the state is still written (tests
++ *                         the watchdog's relaunch with the state)
++ *   FUNKEY_TEST_WATCHDOG_SECONDS  the watchdog's delay instead of 2 s, for
++ *                         machines slower than the console (the test VM)
++ * Without them a PC build still saves a state on SIGUSR1, then just exits.
++ */
++#ifndef FRONTEND_FKOS_H
++#define FRONTEND_FKOS_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Call first in main(), before any other thread exists: SDL, the core and the
++ * plugins start threads, which inherit the signal mask set here. */
++void fkos_init(void);
++
++/* Log what fkos_init() got (signal thread priority, takeover mode). */
++void fkos_describe(void);
++
++/* Install the crash handler. Call after SDL_Init(), so that it can chain to
++ * SDL's own handler (which gives the console back). */
++void fkos_install_crash_handler(void);
++
++/* Running on a FunKey S? (the device tree names the Allwinner V3s) */
++int fkos_is_funkey(void);
++
++/* --- Stopping and powering off --- */
++
++/* SIGTERM, SIGINT or SIGHUP arrived: the main loop should stop. */
++int fkos_stop_requested(void);
++
++/* The power-off was taken over: save a state, stop, clean up, then call
++ * fkos_finish_poweroff(). */
++int fkos_poweroff_requested(void);
++
++/* Seconds since the power-off signal (0 if none). */
++double fkos_poweroff_seconds(void);
++
++/* What instant play relaunches at the next boot: this program (argv[0], as
++ * given) and the ROM. Set early: the watchdog needs it too. */
++void fkos_set_relaunch(const char *argv0, const char *rom);
++
++/* From any thread: the power-off's state is completely written to
++ * `state_file`, which must stay valid. If the main thread then doesn't reach
++ * fkos_finish_poweroff() in time, the watchdog relaunches with it. */
++void fkos_poweroff_state_written(const char *state_file);
++
++/* From the main thread, once emulation is over: register the relaunch (with
++ * `state_file`, or without a state if NULL) and power off. Does nothing unless
++ * a power-off was requested. Does not return on the console. */
++void fkos_finish_poweroff(const char *state_file);
++
++/* --- The console --- */
++
++/* Set the CPU clock (FunKey only; 0 leaves it alone). The clock found is
++ * restored at exit, on a crash and before powering off. Returns the clock now
++ * in MHz, or 0 if it was not touched. */
++int fkos_set_cpu_mhz(int mhz);
++void fkos_restore_cpu_clock(void);
++
++/* Keep the SPI controller the display hangs off powered ("on" in its runtime
++ * power management) instead of waking it up for every picture; the setting
++ * before is put back at exit and on a crash. FunKey only. */
++void fkos_keep_spi_powered(void);
++void fkos_restore_spi_power(void);
++
++/* Switch the speaker's amplifier on (FunKey-OS's `audio_amp on`): RetroFE
++ * switches it off after each game. FunKey only. */
++void fkos_amp_on(void);
++/* Switch it on or off (the menu has it off, as FunKey-OS's emulators do). */
++void fkos_amp(int on);
++
++/* FunKey-OS's volume and brightness, 0-100, as its `volume get` and
++ * `brightness get` give them; -1 if unknown (not a FunKey). Setting them
++ * (`volume set N`) is what FunKey-OS's own menus do: it keeps them for the
++ * next boot (in the bootloader's settings). FunKey only, like the amplifier,
++ * unless FUNKEY_VOLUME, FUNKEY_BRIGHTNESS or FUNKEY_AUDIO_AMP names a
++ * stand-in (tests). */
++int fkos_volume_get(void);
++void fkos_volume_set(int percent);
++int fkos_brightness_get(void);
++void fkos_brightness_set(int percent);
++
++/* Show text on the display driver's notification overlay (8x8 font, 30
++ * characters a line, '^' or '\n' breaks lines); "" clears it. Returns 0 if
++ * shown. */
++int fkos_notify(const char *text);
++
++/* Non-zero if the overlay still shows `text` (another program may have
++ * replaced it, e.g. FunKey-OS's volume display). */
++int fkos_notify_shows(const char *text);
++
++/* Send stdout/stderr to a log file from now on, keeping the previous two as
++ * FILE.1 and FILE.2. Returns 0 on success. */
++int fkos_log_to_file(const char *path);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* FRONTEND_FKOS_H */
+diff --git a/src/emu/funkey/include/funkey/state.h b/src/emu/funkey/include/funkey/state.h
+index 709a47521..20a0f8694 100755
+--- a/src/emu/funkey/include/funkey/state.h
++++ b/src/emu/funkey/include/funkey/state.h
+@@ -141,6 +141,13 @@ namespace eka2l1::funkey {
+         void start_threads();
+         void stop_threads();
+ 
++        /**
++         * Stop the guest for a power-off: the OS thread ends (no guest code writes a file any more), the graphics
++         * driver is aborted; the system is left as it is (its teardown takes seconds). The game's files are stdio
++         * streams, flushed by fflush(NULL) before the power-off.
++         */
++        void stop_for_poweroff();
++
+         void on_system_reset(system *the_sys);
+         void sync_runtime_files();
+         void register_draw_callback();
+diff --git a/src/emu/funkey/src/cpuclock.c b/src/emu/funkey/src/cpuclock.c
+new file mode 100644
+index 000000000..025b4d99f
+--- /dev/null
++++ b/src/emu/funkey/src/cpuclock.c
+@@ -0,0 +1,102 @@
++/* From my other FunKey S projects, unchanged but for the include paths: FunKey-OS's power-off
++ * protocol, the crash handler, the CPU clock and the overlay, measured on the console there. */
++/* SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * The CPU clock of the FunKey S. See cpuclock.h.
++ */
++#include <funkey/cpuclock.h>
++
++#include <fcntl.h>
++#include <stddef.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#define CCU_BASE 0x01c20000
++#define PLL_CPUX (0x000 / 4)
++#define CPU_AXI_CFG (0x050 / 4)
++#define PLL_ENABLE (1u << 31)
++#define PLL_LOCK (1u << 28)
++#define PLL_K2_M1 (1u << 4)
++#define PLL_K4_M2 ((3u << 4) | 1u)
++#define CPU_SRC_MASK (3u << 16)
++#define CPU_SRC_OSC24M (1u << 16)
++#define CPU_SRC_PLL (2u << 16)
++
++static void spin(uint32_t count)
++{
++    volatile uint32_t n = count;
++    while (n--)
++        ;
++}
++
++static uint32_t pll_mhz(uint32_t pll)
++{
++    uint32_t n = ((pll >> 8) & 0x1f) + 1;
++    uint32_t k = ((pll >> 4) & 3) + 1;
++    uint32_t m = (pll & 3) + 1;
++    uint32_t p = 1u << ((pll >> 16) & 3);
++    return 24 * n * k / (m * p);
++}
++
++/* N, K and M for mhz (a multiple of 48), chosen as U-Boot does. The PLL itself
++ * runs at 24 MHz * N * K: keeping U-Boot's K = 4, M = 2 above 1152 MHz puts it
++ * out of its range, and on the console the CPU then ran at about 785 MHz while
++ * the register still read 1296 (found in my other FunKey S projects). */
++static uint32_t pll_factors(uint32_t mhz)
++{
++    if (mhz > 1152)
++        return ((mhz / 48 - 1) << 8) | PLL_K2_M1;
++    if (mhz > 768)
++        return ((mhz / 48 - 1) << 8) | PLL_K4_M2;
++    return (mhz / 24 - 1) << 8;
++}
++
++/* The lock bit drops while the PLL settles: give it some time before polling. */
++static int wait_lock(volatile uint32_t *ccu)
++{
++    int i;
++    spin(3000);
++    for (i = 0; i < 1000000; i++) {
++        if (ccu[PLL_CPUX] & PLL_LOCK)
++            return 1;
++    }
++    return 0;
++}
++
++volatile uint32_t *funkey_map_clock_registers(void)
++{
++    int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
++    if (fd < 0)
++        return NULL;
++    void *ccu = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, CCU_BASE);
++    close(fd);
++    return ccu == MAP_FAILED ? NULL : (volatile uint32_t *)ccu;
++}
++
++unsigned funkey_cpu_mhz(volatile uint32_t *ccu)
++{
++    return ((ccu[CPU_AXI_CFG] & CPU_SRC_MASK) >= CPU_SRC_PLL) ? pll_mhz(ccu[PLL_CPUX]) : 24;
++}
++
++int funkey_set_cpu_mhz(volatile uint32_t *ccu, int mhz)
++{
++    uint32_t axi = ccu[CPU_AXI_CFG];
++    uint32_t old = ccu[PLL_CPUX];
++    if (mhz < FUNKEY_CPU_MHZ_MIN)
++        mhz = FUNKEY_CPU_MHZ_MIN;
++    if (mhz > FUNKEY_CPU_MHZ_MAX)
++        mhz = FUNKEY_CPU_MHZ_MAX;
++    mhz -= mhz % FUNKEY_CPU_MHZ_STEP;
++
++    ccu[CPU_AXI_CFG] = (axi & ~CPU_SRC_MASK) | CPU_SRC_OSC24M;
++    spin(1000);
++    ccu[PLL_CPUX] = PLL_ENABLE | pll_factors((uint32_t)mhz);
++    int locked = wait_lock(ccu);
++    if (!locked) {
++        ccu[PLL_CPUX] = old;
++        wait_lock(ccu);
++    }
++    ccu[CPU_AXI_CFG] = (axi & ~CPU_SRC_MASK) | CPU_SRC_PLL;
++    spin(1000);
++    return locked;
++}
+diff --git a/src/emu/funkey/src/fkos.c b/src/emu/funkey/src/fkos.c
+new file mode 100644
+index 000000000..980383f14
+--- /dev/null
++++ b/src/emu/funkey/src/fkos.c
+@@ -0,0 +1,891 @@
++/* From my other FunKey S projects, unchanged but for the include paths: FunKey-OS's power-off
++ * protocol, the crash handler, the CPU clock and the overlay, measured on the console there. */
++/* SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * FunKey-OS integration. See fkos.h for the design.
++ */
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE /* pthread_getattr_np, SCHED_RESET_ON_FORK */
++#endif
++#include <funkey/fkos.h>
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <sched.h>
++#include <signal.h>
++#include <spawn.h>
++#include <stdarg.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/resource.h>
++#include <sys/syscall.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <funkey/cpuclock.h>
++
++#ifndef SCHED_RESET_ON_FORK
++#define SCHED_RESET_ON_FORK 0x40000000
++#endif
++
++extern char **environ;
++
++/* Above everything else on the one core, so that the takeover fits in
++ * FunKey-OS's 0.1 s whatever the emulation is doing. */
++#define SIGNAL_PRIORITY 20
++#define SIGNAL_STACK_BYTES (64 * 1024)
++/* Once the power-off is taken over, the frontend's other threads (the
++ * emulation, the core's worker writing the state, the cleanup) take the CPU
++ * before FunKey-OS's programs (`powerdown handle`, started then, among them):
++ * at nice -10 they get about 90% of it. */
++#define POWEROFF_NICE (-10)
++/* The main thread has this long after the signal to save a state and reach
++ * fkos_finish_poweroff()... (a closed lid cuts the power after 3 s) */
++#define WATCHDOG_SECONDS 2.0
++/* ...and this long in all, once it is finishing the power-off itself. */
++#define MAIN_FINISH_SECONDS 2.6
++
++#define DEFAULT_NOTIFICATION "/sys/class/graphics/fb0/notification"
++#define SHUTTING_DOWN "   Shutting down..."
++
++enum stage {
++    STAGE_NONE,
++    STAGE_REQUESTED, /* taken over: the main thread must stop */
++    STAGE_MAIN,      /* the main thread is finishing it */
++    STAGE_WATCHDOG,  /* the signal thread is */
++};
++
++static atomic_int g_stage = STAGE_NONE;
++static atomic_int g_stop_signal = 0;
++static double g_poweroff_time;
++static atomic_int g_handle_pid = -1;
++static _Atomic(const char *) g_written_state; /* fkos_poweroff_state_written() */
++
++static double g_watchdog_seconds = WATCHDOG_SECONDS;
++static double g_main_finish_seconds = MAIN_FINISH_SECONDS;
++
++static int g_takeover;             /* talk to FunKey-OS (console, or stand-ins) */
++static const char *g_powerdown = "powerdown";
++static const char *g_instant_play = "instant_play";
++static char g_schedule_pattern[128];
++static const char *g_notification = DEFAULT_NOTIFICATION;
++
++static char g_relaunch_argv0[4096];
++static char g_relaunch_rom[4096];
++
++static char g_report[256];
++
++static volatile uint32_t *g_ccu;
++static atomic_int g_clock_to_restore = 0;
++
++/* Runtime power management of the SPI controller the display hangs off */
++#define SPI_POWER "/sys/devices/platform/soc/1c68000.spi/power/control"
++static char g_spi_power_before[16];
++static atomic_int g_spi_to_restore = 0;
++
++static struct sigaction g_old_crash_actions[NSIG];
++
++/* ------------------------------------------------------------------------- */
++
++static double now(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return ts.tv_sec + ts.tv_nsec / 1e9;
++}
++
++/* A log line written at once with write(2): the signal thread must not wait on
++ * stdio's lock, which the main thread may hold. */
++static void raw_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++static void raw_log(const char *fmt, ...)
++{
++    char line[512];
++    va_list ap;
++    va_start(ap, fmt);
++    int n = vsnprintf(line, sizeof(line) - 2, fmt, ap);
++    va_end(ap);
++    if (n < 0)
++        return;
++    if (n > (int)sizeof(line) - 2)
++        n = sizeof(line) - 2;
++    line[n++] = '\n';
++    if (write(STDERR_FILENO, line, n) < 0) {
++        /* nowhere else to say it */
++    }
++}
++
++static sigset_t stop_signals(void)
++{
++    sigset_t set;
++    sigemptyset(&set);
++    sigaddset(&set, SIGUSR1);
++    sigaddset(&set, SIGTERM);
++    sigaddset(&set, SIGINT);
++    sigaddset(&set, SIGHUP);
++    return set;
++}
++
++/* Start a program with the signals as a fresh process has them, and its
++ * standard output into the pipe `out` if that isn't -1. Looks in PATH, then
++ * in /usr/local/sbin, where FunKey-OS keeps its commands. */
++static pid_t spawn_out(const char *program, const char *arg1, const char *arg2, int out)
++{
++    const char *argv[] = { program, arg1, arg2, NULL };
++    posix_spawnattr_t attr;
++    posix_spawn_file_actions_t actions;
++    sigset_t none, defaults = stop_signals();
++    pid_t pid = -1;
++    int err;
++
++    sigemptyset(&none);
++    sigaddset(&defaults, SIGPIPE);
++    posix_spawnattr_init(&attr);
++    posix_spawnattr_setsigmask(&attr, &none);
++    posix_spawnattr_setsigdefault(&attr, &defaults);
++    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
++    posix_spawn_file_actions_init(&actions);
++    if (out >= 0)
++        posix_spawn_file_actions_adddup2(&actions, out, STDOUT_FILENO);
++    err = posix_spawnp(&pid, program, &actions, &attr, (char *const *)argv, environ);
++    if (err == ENOENT && strchr(program, '/') == NULL) {
++        char path[256];
++        snprintf(path, sizeof(path), "/usr/local/sbin/%s", program);
++        err = posix_spawn(&pid, path, &actions, &attr, (char *const *)argv, environ);
++    }
++    posix_spawn_file_actions_destroy(&actions);
++    posix_spawnattr_destroy(&attr);
++    if (err != 0) {
++        errno = err;
++        return -1;
++    }
++    return pid;
++}
++
++static pid_t spawn(const char *program, const char *arg1, const char *arg2)
++{
++    return spawn_out(program, arg1, arg2, -1);
++}
++
++static void write_notification(const char *text)
++{
++    int fd = open(g_notification, O_WRONLY | O_TRUNC | O_CLOEXEC);
++    if (fd < 0)
++        return;
++    if (write(fd, text, strlen(text)) < 0) {
++        /* the main loop shows its own messages too */
++    }
++    close(fd);
++}
++
++int fkos_is_funkey(void)
++{
++    char buf[512];
++    int fd = open("/proc/device-tree/compatible", O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        return 0;
++    ssize_t n = read(fd, buf, sizeof(buf) - 1);
++    close(fd);
++    if (n <= 0)
++        return 0;
++    for (ssize_t i = 0; i < n; i++) /* the strings are NUL-separated */
++        if (buf[i] == '\0')
++            buf[i] = ' ';
++    buf[n] = '\0';
++    return strstr(buf, "allwinner,sun8i-v3s") != NULL;
++}
++
++/* ------------------------------------------------------------------------- */
++/* The CPU clock */
++
++int fkos_set_cpu_mhz(int mhz)
++{
++    if (mhz <= 0 || !fkos_is_funkey())
++        return 0;
++    if (g_ccu == NULL)
++        g_ccu = funkey_map_clock_registers();
++    if (g_ccu == NULL) {
++        raw_log("[funkey] could not map the CPU clock registers: %s", strerror(errno));
++        return 0;
++    }
++    int before = (int)funkey_cpu_mhz(g_ccu);
++    int locked = funkey_set_cpu_mhz(g_ccu, mhz);
++    int after = (int)funkey_cpu_mhz(g_ccu);
++    int none = 0;
++    if (atomic_compare_exchange_strong(&g_clock_to_restore, &none, before))
++        atexit(fkos_restore_cpu_clock);
++    raw_log("[funkey] CPU clock %d -> %d MHz%s", before, after, locked ? "" : " (PLL did not lock)");
++    return after;
++}
++
++/* Async-signal-safe: register writes only. */
++void fkos_restore_cpu_clock(void)
++{
++    int mhz = atomic_exchange(&g_clock_to_restore, 0);
++    if (mhz > 0 && g_ccu != NULL)
++        funkey_set_cpu_mhz(g_ccu, mhz);
++}
++
++/* ------------------------------------------------------------------------- */
++/* The display's SPI controller */
++
++void fkos_keep_spi_powered(void)
++{
++    char before[sizeof(g_spi_power_before)] = "";
++    int fd, n;
++
++    if (!fkos_is_funkey() || (fd = open(SPI_POWER, O_RDONLY | O_CLOEXEC)) < 0)
++        return;
++    n = (int)read(fd, before, sizeof(before) - 1);
++    close(fd);
++    if (n <= 0)
++        return;
++    before[n] = '\0';
++    before[strcspn(before, "\n")] = '\0';
++    if (strcmp(before, "on") == 0)
++        return;
++    if ((fd = open(SPI_POWER, O_WRONLY | O_CLOEXEC)) < 0)
++        return;
++    n = (int)write(fd, "on", 2);
++    close(fd);
++    if (n != 2)
++        return;
++    memcpy(g_spi_power_before, before, sizeof(before));
++    int none = 0;
++    if (atomic_compare_exchange_strong(&g_spi_to_restore, &none, 1))
++        atexit(fkos_restore_spi_power);
++    raw_log("[funkey] display's SPI controller kept powered (was '%s')", before);
++}
++
++/* Async-signal-safe: open, write, close. */
++void fkos_restore_spi_power(void)
++{
++    if (!atomic_exchange(&g_spi_to_restore, 0))
++        return;
++    int fd = open(SPI_POWER, O_WRONLY | O_CLOEXEC);
++    if (fd >= 0) {
++        if (write(fd, g_spi_power_before, strlen(g_spi_power_before)) < 0) {
++            /* nothing more to do */
++        }
++        close(fd);
++    }
++}
++
++/* ------------------------------------------------------------------------- */
++/* Crashes */
++
++static void add_str(char *buf, size_t *len, size_t size, const char *s)
++{
++    while (*s && *len < size - 1)
++        buf[(*len)++] = *s++;
++}
++
++static void add_hex(char *buf, size_t *len, size_t size, unsigned long v)
++{
++    char digits[2 * sizeof(v) + 1];
++    int n = 0;
++    do {
++        digits[n++] = "0123456789abcdef"[v & 15];
++        v >>= 4;
++    } while (v && n < (int)sizeof(digits));
++    add_str(buf, len, size, "0x");
++    while (n > 0 && *len < size - 1)
++        buf[(*len)++] = digits[--n];
++}
++
++static void on_crash(int sig, siginfo_t *info, void *context)
++{
++    char line[256];
++    size_t len = 0;
++
++    add_str(line, &len, sizeof(line), "[funkey] crash: signal ");
++    add_hex(line, &len, sizeof(line), (unsigned long)sig);
++#if defined(__arm__)
++    const mcontext_t *mc = &((ucontext_t *)context)->uc_mcontext;
++    add_str(line, &len, sizeof(line), " at pc ");
++    add_hex(line, &len, sizeof(line), mc->arm_pc);
++    add_str(line, &len, sizeof(line), ", lr ");
++    add_hex(line, &len, sizeof(line), mc->arm_lr);
++#else
++    (void)context;
++#endif
++    add_str(line, &len, sizeof(line), ", address ");
++    add_hex(line, &len, sizeof(line), (unsigned long)(uintptr_t)info->si_addr);
++    add_str(line, &len, sizeof(line), " (on_crash at ");
++    add_hex(line, &len, sizeof(line), (unsigned long)(uintptr_t)&on_crash);
++    add_str(line, &len, sizeof(line), ")\n");
++    if (write(STDERR_FILENO, line, len) < 0) {
++        /* nowhere else to say it */
++    }
++
++    fkos_restore_cpu_clock();
++    fkos_restore_spi_power();
++
++    /* Then whatever was installed before us (SDL's handler gives the console
++     * back), and finally the default action. */
++    struct sigaction *old = &g_old_crash_actions[sig];
++    if ((old->sa_flags & SA_SIGINFO) && old->sa_sigaction != NULL)
++        old->sa_sigaction(sig, info, context);
++    else if (old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN)
++        old->sa_handler(sig);
++    signal(sig, SIG_DFL);
++    raise(sig);
++}
++
++void fkos_install_crash_handler(void)
++{
++    static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
++    struct sigaction sa;
++    memset(&sa, 0, sizeof(sa));
++    sa.sa_sigaction = on_crash;
++    sa.sa_flags = SA_SIGINFO;
++    sigemptyset(&sa.sa_mask);
++    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++)
++        sigaction(sigs[i], &sa, &g_old_crash_actions[sigs[i]]);
++}
++
++/* ------------------------------------------------------------------------- */
++/* Power-off */
++
++/* End the power-offs FunKey-OS scheduled (`powerdown schedule 0.1`, a shell
++ * script sleeping before `powerdown now`), as `pkill -f "powerdown schedule"`
++ * would: by their command lines. Returns how many. */
++static int kill_scheduled_poweroffs(void)
++{
++    DIR *proc = opendir("/proc");
++    struct dirent *entry;
++    pid_t self = getpid();
++    int killed = 0;
++
++    if (proc == NULL)
++        return -1;
++    while ((entry = readdir(proc)) != NULL) {
++        char *end = NULL;
++        long pid = strtol(entry->d_name, &end, 10);
++        if (*end != '\0' || pid <= 0 || pid == self)
++            continue;
++        char path[48], cmdline[512];
++        snprintf(path, sizeof(path), "/proc/%ld/cmdline", pid);
++        int fd = open(path, O_RDONLY | O_CLOEXEC);
++        if (fd < 0)
++            continue;
++        ssize_t n = read(fd, cmdline, sizeof(cmdline) - 1);
++        close(fd);
++        if (n <= 0)
++            continue;
++        for (ssize_t i = 0; i < n; i++) /* arguments are NUL-separated */
++            if (cmdline[i] == '\0')
++                cmdline[i] = ' ';
++        cmdline[n] = '\0';
++        if (strstr(cmdline, g_schedule_pattern) != NULL && kill((pid_t)pid, SIGTERM) == 0)
++            killed++;
++    }
++    closedir(proc);
++    return killed;
++}
++
++static void reap_handle(void)
++{
++    int pid = atomic_load(&g_handle_pid), status;
++    if (pid > 0 && waitpid(pid, &status, WNOHANG) == pid)
++        atomic_store(&g_handle_pid, -1);
++}
++
++/* Our threads but this one to POWEROFF_NICE (root only, as on the console).
++ * Returns how many. exec passes the main thread's nice value on to
++ * instant_play and `powerdown now`. */
++static int prioritize_threads(void)
++{
++    DIR *task = opendir("/proc/self/task");
++    struct dirent *entry;
++    long self = syscall(SYS_gettid);
++    int done = 0;
++
++    if (task == NULL)
++        return 0;
++    while ((entry = readdir(task)) != NULL) {
++        long tid = strtol(entry->d_name, NULL, 10);
++        if (tid > 0 && tid != self && setpriority(PRIO_PROCESS, (id_t)tid, POWEROFF_NICE) == 0)
++            done++;
++    }
++    closedir(task);
++    return done;
++}
++
++static void take_over_poweroff(const siginfo_t *info)
++{
++    double start = now();
++    g_poweroff_time = start;
++    if (g_takeover) {
++        int killed = kill_scheduled_poweroffs();
++        double killed_at = now();
++        pid_t handle = spawn(g_powerdown, "handle", NULL);
++        atomic_store(&g_handle_pid, handle);
++        write_notification(SHUTTING_DOWN);
++        atomic_store(&g_stage, STAGE_REQUESTED);
++        int prioritized = prioritize_threads();
++        raw_log("[funkey] power-off signal from PID %d taken over in %.1f ms: %d scheduled power-off(s) "
++                "killed after %.1f ms, '%s handle' %s, %d thread(s) at nice %d",
++                (int)info->si_pid, (now() - start) * 1000, killed, (killed_at - start) * 1000, g_powerdown,
++                handle > 0 ? "started" : "NOT started", prioritized, POWEROFF_NICE);
++    } else {
++        atomic_store(&g_stage, STAGE_REQUESTED);
++        raw_log("[funkey] power-off signal from PID %d (PC build: FunKey-OS left alone)", (int)info->si_pid);
++    }
++}
++
++static void ignore_signal(int sig)
++{
++    (void)sig;
++}
++
++/* Run a FunKey-OS command in this process (exec). Returns only on failure. */
++static void exec_command(const char *const argv[])
++{
++    execvp(argv[0], (char *const *)argv);
++    if (errno == ENOENT && strchr(argv[0], '/') == NULL) {
++        char path[256];
++        snprintf(path, sizeof(path), "/usr/local/sbin/%s", argv[0]);
++        execv(path, (char *const *)argv);
++    }
++}
++
++/* Register the relaunch with instant_play (which then runs `powerdown now`
++ * itself), or failing that power off directly. Prepares the process for exec:
++ * FunKey-OS remounts the SD card read-only before powering off, which a file
++ * still open for writing there (our log, a save) would prevent. Returns only
++ * if nothing could be run. */
++static void exec_poweroff(const char *state_file)
++{
++    struct sigaction nothing;
++    sigset_t stop = stop_signals();
++    int log_fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
++    int null_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
++
++    /* Late signals are caught by a handler that does nothing until the exec
++     * (which puts caught signals back to their defaults). */
++    memset(&nothing, 0, sizeof(nothing));
++    nothing.sa_handler = ignore_signal;
++    sigemptyset(&nothing.sa_mask);
++    sigaction(SIGUSR1, &nothing, NULL);
++    sigaction(SIGTERM, &nothing, NULL);
++    sigaction(SIGINT, &nothing, NULL);
++    sigaction(SIGHUP, &nothing, NULL);
++    signal(SIGPIPE, SIG_DFL);
++    pthread_sigmask(SIG_UNBLOCK, &stop, NULL);
++
++    if (null_fd >= 0) {
++        dup2(null_fd, STDOUT_FILENO);
++        dup2(null_fd, STDERR_FILENO);
++        close(null_fd);
++    }
++    for (int fd = 3; fd < 1024; fd++)
++        fcntl(fd, F_SETFD, FD_CLOEXEC);
++
++    if (g_relaunch_argv0[0] && g_relaunch_rom[0]) {
++        if (state_file != NULL) {
++            const char *argv[] = { g_instant_play, "save", g_relaunch_argv0, "-loadStateFile",
++                                   state_file, g_relaunch_rom, NULL };
++            exec_command(argv);
++        } else {
++            const char *argv[] = { g_instant_play, "save", g_relaunch_argv0, g_relaunch_rom, NULL };
++            exec_command(argv);
++        }
++    }
++    const char *argv[] = { g_powerdown, "now", NULL };
++    exec_command(argv);
++
++    int err = errno;
++    if (log_fd >= 0) {
++        dup2(log_fd, STDOUT_FILENO);
++        dup2(log_fd, STDERR_FILENO);
++        close(log_fd);
++    }
++    raw_log("[funkey] power-off: could not run %s or %s (%s): the console stays on",
++            g_instant_play, g_powerdown, strerror(err));
++}
++
++static void watchdog(int stage)
++{
++    /* A state the core has completely written is good to resume from, even if
++     * the main thread is stuck after it (in the cleanup, say). */
++    const char *state = atomic_load(&g_written_state);
++    if (stage == STAGE_REQUESTED) {
++        int expected = STAGE_REQUESTED;
++        if (!atomic_compare_exchange_strong(&g_stage, &expected, STAGE_WATCHDOG))
++            return;
++        if (state != NULL)
++            raw_log("[funkey] power-off watchdog: not finished %.0f ms after the signal, but the state is written; "
++                    "powering off with it",
++                    (now() - g_poweroff_time) * 1000);
++        else
++            raw_log("[funkey] power-off watchdog: no state saved %.0f ms after the signal; powering off without it",
++                    (now() - g_poweroff_time) * 1000);
++    } else {
++        raw_log("[funkey] power-off watchdog: still not powered off %.0f ms after the signal; powering off from "
++                "here, %s the state",
++                (now() - g_poweroff_time) * 1000, state != NULL ? "with" : "without");
++    }
++    if (!g_takeover) {
++        raw_log("[funkey] (PC build) would run: %s save %s%s%s %s; exiting", g_instant_play, g_relaunch_argv0,
++                state ? " -loadStateFile " : "", state ? state : "", g_relaunch_rom);
++        _exit(128 + SIGUSR1);
++    }
++    kill_scheduled_poweroffs();
++    sync();
++    fkos_restore_cpu_clock();
++    /* exec keeps the thread's priority: FunKey-OS's scripts must not run in
++     * real time. */
++    struct sched_param normal;
++    memset(&normal, 0, sizeof(normal));
++    pthread_setschedparam(pthread_self(), SCHED_OTHER, &normal);
++    exec_poweroff(state);
++    _exit(128 + SIGUSR1);
++}
++
++static void on_signal(int sig, const siginfo_t *info)
++{
++    if (sig == SIGUSR1) {
++        int stage = atomic_load(&g_stage);
++        if (stage == STAGE_NONE) {
++            take_over_poweroff(info);
++        } else if (g_takeover) {
++            /* Each of FunKey-OS's triggers (power button, lid, low battery)
++             * schedules a power-off of its own. */
++            int killed = kill_scheduled_poweroffs();
++            raw_log("[funkey] power-off signal again (from PID %d): %d scheduled power-off(s) killed",
++                    (int)info->si_pid, killed);
++        }
++        return;
++    }
++    if (atomic_load(&g_stage) != STAGE_NONE)
++        return; /* powering off already */
++    int none = 0;
++    if (atomic_compare_exchange_strong(&g_stop_signal, &none, sig))
++        return;
++    /* A second one: the main loop hasn't stopped. */
++    raw_log("[funkey] signal %d again: quitting at once", sig);
++    fkos_restore_cpu_clock();
++    _exit(128 + sig);
++}
++
++static void *signal_thread(void *arg)
++{
++    sigset_t set = stop_signals();
++    (void)arg;
++    for (;;) {
++        siginfo_t info;
++        int sig, stage = atomic_load(&g_stage);
++        memset(&info, 0, sizeof(info));
++        if (stage == STAGE_REQUESTED || stage == STAGE_MAIN) {
++            reap_handle();
++            double due = g_poweroff_time + (stage == STAGE_REQUESTED ? g_watchdog_seconds : g_main_finish_seconds);
++            double left = due - now();
++            if (left <= 0) {
++                watchdog(stage);
++                continue;
++            }
++            double wait = left < 0.05 ? left : 0.05;
++            struct timespec ts = { (time_t)wait, (long)((wait - (time_t)wait) * 1e9) };
++            sig = sigtimedwait(&set, &info, &ts);
++        } else {
++            sig = sigwaitinfo(&set, &info);
++        }
++        if (sig > 0)
++            on_signal(sig, &info);
++    }
++    return NULL;
++}
++
++static void start_signal_thread(void)
++{
++    static const struct {
++        int policy; /* -1: inherited */
++        const char *name;
++    } attempts[] = {
++        { SCHED_FIFO | SCHED_RESET_ON_FORK, "SCHED_FIFO" }, /* musl passes the flag on to the kernel */
++        { SCHED_FIFO, "SCHED_FIFO (no reset on fork)" },
++        { -1, "normal priority" },
++    };
++    pthread_t thread;
++    const char *got = NULL;
++
++    for (size_t i = 0; i < sizeof(attempts) / sizeof(attempts[0]) && got == NULL; i++) {
++        pthread_attr_t attr;
++        int err = 0;
++        pthread_attr_init(&attr);
++        pthread_attr_setstacksize(&attr, SIGNAL_STACK_BYTES);
++        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++        if (attempts[i].policy >= 0) {
++            struct sched_param param;
++            memset(&param, 0, sizeof(param));
++            param.sched_priority = SIGNAL_PRIORITY;
++            err = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
++            if (!err)
++                err = pthread_attr_setschedpolicy(&attr, attempts[i].policy);
++            if (!err)
++                err = pthread_attr_setschedparam(&attr, &param);
++        }
++        if (!err && pthread_create(&thread, &attr, signal_thread, NULL) == 0)
++            got = attempts[i].name;
++        pthread_attr_destroy(&attr);
++    }
++    if (got == NULL) {
++        snprintf(g_report, sizeof(g_report), "NO signal thread: power-off and stop signals are lost");
++        return;
++    }
++
++    /* Its stack in memory for good: it must answer within 0.1 s even while
++     * the emulator is swapping. */
++    const char *locked = "stack not locked";
++    pthread_attr_t actual;
++    if (pthread_getattr_np(thread, &actual) == 0) {
++        void *stack;
++        size_t size;
++        if (pthread_attr_getstack(&actual, &stack, &size) == 0 && mlock(stack, size) == 0)
++            locked = "stack locked";
++        pthread_attr_destroy(&actual);
++    }
++    snprintf(g_report, sizeof(g_report), "signal thread at %s, %s", got, locked);
++}
++
++void fkos_init(void)
++{
++    const char *env;
++    sigset_t stop = stop_signals();
++
++    pthread_sigmask(SIG_BLOCK, &stop, NULL);
++    signal(SIGPIPE, SIG_IGN);
++
++    g_takeover = fkos_is_funkey();
++    if ((env = getenv("FUNKEY_POWERDOWN")) != NULL && *env) {
++        g_powerdown = env;
++        g_takeover = 1;
++    }
++    if ((env = getenv("FUNKEY_INSTANT_PLAY")) != NULL && *env)
++        g_instant_play = env;
++    if ((env = getenv("FUNKEY_NOTIFICATION")) != NULL && *env)
++        g_notification = env;
++    if ((env = getenv("FUNKEY_TEST_WATCHDOG_SECONDS")) != NULL && atof(env) > 0) {
++        g_watchdog_seconds = atof(env);
++        g_main_finish_seconds = g_watchdog_seconds + (MAIN_FINISH_SECONDS - WATCHDOG_SECONDS);
++    }
++    const char *base = strrchr(g_powerdown, '/');
++    snprintf(g_schedule_pattern, sizeof(g_schedule_pattern), "%s schedule", base ? base + 1 : g_powerdown);
++
++    start_signal_thread();
++}
++
++void fkos_describe(void)
++{
++    raw_log("[funkey] %s; power-off %s", g_report,
++            g_takeover ? "taken over from FunKey-OS" : "not taken over (not a FunKey)");
++    if (g_watchdog_seconds != WATCHDOG_SECONDS)
++        raw_log("[funkey] test: power-off watchdog after %.1f s instead of %.1f s", g_watchdog_seconds,
++                WATCHDOG_SECONDS);
++}
++
++int fkos_stop_requested(void)
++{
++    return atomic_load(&g_stop_signal) != 0;
++}
++
++int fkos_poweroff_requested(void)
++{
++    return atomic_load(&g_stage) != STAGE_NONE;
++}
++
++double fkos_poweroff_seconds(void)
++{
++    return fkos_poweroff_requested() ? now() - g_poweroff_time : 0;
++}
++
++void fkos_set_relaunch(const char *argv0, const char *rom)
++{
++    snprintf(g_relaunch_argv0, sizeof(g_relaunch_argv0), "%s", argv0);
++    snprintf(g_relaunch_rom, sizeof(g_relaunch_rom), "%s", rom);
++}
++
++void fkos_poweroff_state_written(const char *state_file)
++{
++    atomic_store(&g_written_state, state_file);
++}
++
++void fkos_finish_poweroff(const char *state_file)
++{
++    int expected = STAGE_REQUESTED;
++    if (!atomic_compare_exchange_strong(&g_stage, &expected, STAGE_MAIN)) {
++        if (expected != STAGE_WATCHDOG)
++            return;
++        for (;;) /* the watchdog has it and will end this process */
++            pause();
++    }
++    fflush(NULL);
++    raw_log("[funkey] power-off: finishing %.0f ms after the signal, state %s",
++            (now() - g_poweroff_time) * 1000, state_file ? "saved" : "NOT saved");
++    if (!g_takeover) {
++        raw_log("[funkey] (PC build) would run: %s save %s%s%s %s", g_instant_play, g_relaunch_argv0,
++                state_file ? " -loadStateFile " : "", state_file ? state_file : "", g_relaunch_rom);
++        return;
++    }
++    sync();
++    fkos_restore_cpu_clock();
++    reap_handle();
++    exec_poweroff(state_file);
++}
++
++/* ------------------------------------------------------------------------- */
++/* Amplifier, overlay, log */
++
++/* Run `program arg1 [arg2]` and wait for it; the start of its output in out
++ * (if not NULL). Returns its exit status, or -1 if it couldn't run. */
++static int run_command(const char *program, const char *arg1, const char *arg2, char *out, size_t size)
++{
++    int fds[2] = { -1, -1 }, status;
++    size_t got = 0;
++    pid_t pid;
++
++    if (out != NULL && pipe2(fds, O_CLOEXEC) != 0)
++        return -1;
++    pid = spawn_out(program, arg1, arg2, fds[1]);
++    if (fds[1] >= 0)
++        close(fds[1]);
++    if (pid > 0 && out != NULL) {
++        for (;;) {
++            char rest[64];
++            ssize_t n = got + 1 < size ? read(fds[0], out + got, size - 1 - got) : read(fds[0], rest, sizeof(rest));
++            if (n < 0 && errno == EINTR)
++                continue;
++            if (n <= 0)
++                break;
++            if (got + 1 < size)
++                got += n;
++        }
++        out[got] = '\0';
++    }
++    if (fds[0] >= 0)
++        close(fds[0]);
++    if (pid <= 0)
++        return -1;
++    while (waitpid(pid, &status, 0) < 0)
++        if (errno != EINTR)
++            return -1;
++    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
++}
++
++/* FunKey-OS's command, or its stand-in from the environment (tests); NULL
++ * where there is neither. */
++static const char *fkos_command(const char *name, const char *env_name)
++{
++    const char *env = getenv(env_name);
++    if (env != NULL && *env)
++        return env;
++    return fkos_is_funkey() ? name : NULL;
++}
++
++void fkos_amp(int on)
++{
++    const char *cmd = fkos_command("audio_amp", "FUNKEY_AUDIO_AMP");
++    if (cmd != NULL)
++        run_command(cmd, on ? "on" : "off", NULL, NULL, 0);
++}
++
++void fkos_amp_on(void)
++{
++    fkos_amp(1);
++}
++
++static int get_percent(const char *name, const char *env_name)
++{
++    const char *cmd = fkos_command(name, env_name);
++    char out[32];
++    if (cmd == NULL || run_command(cmd, "get", NULL, out, sizeof(out)) != 0 || out[0] < '0' || out[0] > '9')
++        return -1;
++    int value = atoi(out);
++    return value <= 100 ? value : 100;
++}
++
++static void set_percent(const char *name, const char *env_name, int percent)
++{
++    const char *cmd = fkos_command(name, env_name);
++    char value[16];
++    if (cmd == NULL)
++        return;
++    snprintf(value, sizeof(value), "%d", percent < 0 ? 0 : percent > 100 ? 100 : percent);
++    run_command(cmd, "set", value, NULL, 0);
++}
++
++int fkos_volume_get(void)
++{
++    return get_percent("volume", "FUNKEY_VOLUME");
++}
++
++void fkos_volume_set(int percent)
++{
++    set_percent("volume", "FUNKEY_VOLUME", percent);
++}
++
++int fkos_brightness_get(void)
++{
++    return get_percent("brightness", "FUNKEY_BRIGHTNESS");
++}
++
++void fkos_brightness_set(int percent)
++{
++    set_percent("brightness", "FUNKEY_BRIGHTNESS", percent);
++}
++
++int fkos_notify(const char *text)
++{
++    char buf[401];
++    int fd = open(g_notification, O_WRONLY | O_TRUNC | O_CLOEXEC);
++    if (fd < 0)
++        return -1;
++    /* The driver removes the message on "clear" and draws at most 400
++     * characters. */
++    snprintf(buf, sizeof(buf), "%s", text[0] ? text : "clear");
++    ssize_t n = write(fd, buf, strlen(buf));
++    close(fd);
++    return n < 0 ? -1 : 0;
++}
++
++int fkos_notify_shows(const char *text)
++{
++    char buf[512];
++    int fd = open(g_notification, O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        return 0;
++    ssize_t n = read(fd, buf, sizeof(buf) - 1);
++    close(fd);
++    if (n <= 0)
++        return 0;
++    buf[n] = '\0';
++    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
++        buf[--n] = '\0';
++    return strcmp(buf, text) == 0;
++}
++
++int fkos_log_to_file(const char *path)
++{
++    char old1[4096], old2[4096];
++    snprintf(old1, sizeof(old1), "%s.1", path);
++    snprintf(old2, sizeof(old2), "%s.2", path);
++    rename(old1, old2);
++    rename(path, old1);
++    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
++    if (fd < 0)
++        return -1;
++    fflush(stdout);
++    fflush(stderr);
++    dup2(fd, STDOUT_FILENO);
++    dup2(fd, STDERR_FILENO);
++    close(fd);
++    setvbuf(stdout, NULL, _IOLBF, 0);
++    return 0;
++}
+diff --git a/src/emu/funkey/src/main.cpp b/src/emu/funkey/src/main.cpp
+index d5c388bfc..294566b56 100755
+--- a/src/emu/funkey/src/main.cpp
++++ b/src/emu/funkey/src/main.cpp
+@@ -30,6 +30,7 @@
+ // and --seconds N end the run.
+ 
+ #include <funkey/display.h>
++#include <funkey/fkos.h>
+ #include <funkey/input.h>
+ #include <funkey/state.h>
+ 
+@@ -38,6 +39,8 @@
+ #include <common/platform.h>
+ 
+ #include <drivers/graphics/backend/soft/graphics_soft.h>
++#include <services/applist/applist.h>
++#include <system/epoc.h>
+ 
+ #include <chrono>
+ #include <csignal>
+@@ -56,12 +59,9 @@
+ using namespace eka2l1;
+ 
+ namespace {
++    // Set by the Menu key (and the run limits): end the main loop.
+     std::atomic<bool> signal_quit{ false };
+ 
+-    void on_signal(int) {
+-        signal_quit = true;
+-    }
+-
+     void usage() {
+         std::fprintf(stderr,
+             "usage: eka2l1_funkey [options]\n"
+@@ -225,6 +225,10 @@ namespace {
+ }
+ 
+ int main(int argc, char **argv) {
++    // Before any thread exists: the stop signals and FunKey-OS's power-off (SIGUSR1) are blocked in every thread
++    // and taken by a thread of fkos's own, at real-time priority.
++    fkos_init();
++
+     eka2l1::funkey::emulator state;
+     if (!parse_args(argc, argv, state.opts)) {
+         return 2;
+@@ -234,6 +238,12 @@ int main(int argc, char **argv) {
+         return 1;
+     }
+ 
++    fkos_describe();
++    fkos_install_crash_handler();
++    if (fkos_is_funkey()) {
++        fkos_keep_spi_powered();
++    }
++
+     // One-shot commands.
+     if (!state.opts.rom_path.empty()) {
+         return (state.install_device(state.opts.rom_path, state.opts.rpkg_path) == 0) ? 0 : 1;
+@@ -277,27 +287,25 @@ int main(int argc, char **argv) {
+         return 1;
+     }
+ 
+-    std::signal(SIGINT, on_signal);
+-    std::signal(SIGTERM, on_signal);
+-    // FunKey-OS's power-off sends SIGUSR1 to the recorded PID: for now, a clean exit (M3 of the plan takes it over
+-    // properly, with the game's files synced and a watchdog).
+-    std::signal(SIGUSR1, on_signal);
+-
+     state.start_threads();
+ 
+-    // The keys. On a PC without input devices (or permission) the emulator runs without keys.
++    // The keys. The console's button daemon (or the VM's stand-in) may bring its keyboard up after us: looked for
++    // again every two seconds until found. On a PC without input devices the emulator runs without keys.
+     eka2l1::funkey::evdev_input input;
++    auto on_key = [&state](const int key, const bool pressed) { state.key_event(key, pressed); };
++    auto on_menu = [](const int, const bool pressed) {
++        if (pressed) {
++            LOG_INFO(FRONTEND_CMDLINE, "Menu pressed: exiting (the menu comes later)");
++            signal_quit = true;
++        }
++    };
++    bool input_started = false;
++    auto last_input_scan = std::chrono::steady_clock::now();
+     if (input.open(state.opts.input_devices) > 0) {
+-        input.start(
+-            [&state](const int key, const bool pressed) { state.key_event(key, pressed); },
+-            [](const int, const bool pressed) {
+-                if (pressed) {
+-                    LOG_INFO(FRONTEND_CMDLINE, "Menu pressed: exiting (the menu comes later)");
+-                    signal_quit = true;
+-                }
+-            });
++        input.start(on_key, on_menu);
++        input_started = true;
+     } else {
+-        LOG_INFO(FRONTEND_CMDLINE, "No input device: running without keys");
++        LOG_INFO(FRONTEND_CMDLINE, "No input device yet: running without keys, looking again every 2 s");
+     }
+ 
+     // What to run.
+@@ -319,7 +327,17 @@ int main(int argc, char **argv) {
+             return 1;
+         }
+     } else {
+-        LOG_INFO(FRONTEND_CMDLINE, "Nothing to launch (--game or --app): running the device's own startup");
++        // RetroFE starts the OPK without a file: the game card installed on E: (the last one given) runs.
++        eka2l1::apa_app_registry mounted;
++        if (state.symsys->get_ngage_game_info_mounted(mounted)) {
++            LOG_INFO(FRONTEND_CMDLINE, "No game given: launching the card installed on E:");
++            if (!state.launch_app(mounted.mandatory_info.uid)) {
++                state.stop_threads();
++                return 1;
++            }
++        } else {
++            LOG_INFO(FRONTEND_CMDLINE, "Nothing to launch (--game or --app) and no game card on E:");
++        }
+     }
+ 
+     // The main thread watches: frames, time, signals, scripted keys and screenshots, and prints statistics.
+@@ -342,13 +360,21 @@ int main(int argc, char **argv) {
+         return base + suffix + ext;
+     };
+ 
+-    while (!state.should_emu_quit && !signal_quit) {
++    while (!state.should_emu_quit && !signal_quit && !fkos_stop_requested() && !fkos_poweroff_requested()) {
+         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+ 
+         const auto now = std::chrono::steady_clock::now();
+         const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - started).count();
+         const double seconds = std::chrono::duration<double>(now - started).count();
+ 
++        if (!input_started && (std::chrono::duration_cast<std::chrono::seconds>(now - last_input_scan).count() >= 2)) {
++            last_input_scan = now;
++            if (input.open(state.opts.input_devices) > 0) {
++                input.start(on_key, on_menu);
++                input_started = true;
++            }
++        }
++
+         for (std::size_t i = 0; i < state.opts.keys.size(); i++) {
+             const eka2l1::funkey::scripted_key &sk = state.opts.keys[i];
+             if ((key_pressed[i] == 0) && (seconds >= sk.at)) {
+@@ -397,7 +423,9 @@ int main(int argc, char **argv) {
+         }
+     }
+ 
+-    input.stop();
++    if (input_started) {
++        input.stop();
++    }
+ 
+     if (capture && !state.opts.screenshot_path.empty()) {
+         if (capture->save_png(state.opts.screenshot_path)) {
+@@ -407,6 +435,23 @@ int main(int argc, char **argv) {
+         }
+     }
+ 
++    // FunKey-OS's power-off: the guest stops, then fkos_finish_poweroff() flushes every stdio stream (the game's
++    // files), syncs and powers off; on the console it does not return. The system's teardown is skipped: it takes
++    // seconds, and fkos's watchdog powers off by itself 2 s after the signal.
++    if (fkos_poweroff_requested()) {
++        const auto stop_started = std::chrono::steady_clock::now();
++        state.stop_for_poweroff();
++        LOG_INFO(FRONTEND_CMDLINE, "Power-off: guest stopped in {} ms",
++            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - stop_started).count());
++        fkos_finish_poweroff(nullptr);
++        return 128 + SIGUSR1;
++    }
++
+     state.stop_threads();
++
++    if (fkos_is_funkey()) {
++        fkos_restore_spi_power();
++    }
++
+     return 0;
+ }
+diff --git a/src/emu/funkey/src/state.cpp b/src/emu/funkey/src/state.cpp
+index 9ef8a1a19..c3ee6270e 100755
+--- a/src/emu/funkey/src/state.cpp
++++ b/src/emu/funkey/src/state.cpp
+@@ -440,6 +440,18 @@ namespace eka2l1::funkey {
+         sensor_driver.reset();
+     }
+ 
++    void emulator::stop_for_poweroff() {
++        should_emu_quit = true;
++
++        if (graphics_driver) {
++            graphics_driver->abort();
++        }
++
++        if (os_thread.joinable()) {
++            os_thread.join();
++        }
++    }
++
+     // Applications ----------------------------------------------------------------------------------------------------------------
+ 
+     bool emulator::launch_app(const std::uint32_t uid) {
+@@ -472,6 +484,31 @@ namespace eka2l1::funkey {
+     }
+ 
+     bool emulator::install_game_card(const std::string &path, std::uint32_t &uid, int &error) {
++        error = 0;
++
++        // A card already on E: (its application folder, system/apps/<name>, is the one registered there) is not
++        // copied again: the SD card is slow and the copy is the whole game.
++        if (common::is_dir(path)) {
++            apa_app_registry mounted;
++            if (symsys->get_ngage_game_info_mounted(mounted)) {
++                const std::string registered = common::lowercase_string(common::ucs2_to_utf8(mounted.mandatory_info.app_path.to_std_string(nullptr)));
++                auto apps = common::make_directory_iterator(eka2l1::add_path(path, "system/apps"), "");
++                common::dir_entry entry;
++                while (apps && (apps->next_entry(entry) == 0)) {
++                    if ((entry.type != common::file_type::FILE_DIRECTORY) || (entry.name == ".") || (entry.name == "..")) {
++                        continue;
++                    }
++
++                    const std::string folder = "\\system\\apps\\" + common::lowercase_string(entry.name) + "\\";
++                    if (registered.find(folder) != std::string::npos) {
++                        uid = mounted.mandatory_info.uid;
++                        LOG_INFO(FRONTEND_CMDLINE, "Game card already installed (UID 0x{:08X}): not copied again", uid);
++                        return true;
++                    }
++                }
++            }
++        }
++
+         std::string game_name;
+         error = static_cast<int>(symsys->install_ngage_game_card(path, [&](std::string name) { game_name = name; }, nullptr));
+ 

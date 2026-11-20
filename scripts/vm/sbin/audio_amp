@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Stand-in for FunKey-OS's audio_amp, which switches the speaker's amplifier on
+# or off: logged only.
+echo "$(cut -d' ' -f1 /proc/uptime) audio_amp $*" >> /tmp/funkey-os.log

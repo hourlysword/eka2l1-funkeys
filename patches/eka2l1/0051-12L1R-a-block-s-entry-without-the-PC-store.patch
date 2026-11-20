@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Fri, 30 Oct 2026 03:21:56 -0400
+Subject: [PATCH] 12L1R: a block's entry without the PC store
+
+Every block's entry stored the block's address as the guest PC (three
+instructions) and then checked the cycles left, with its way out inline
+(four more). Only that way out needs the PC: the dispatcher reads it when the
+run stops. It now stores it itself, out of line after the block's code, and
+the entry is a compare and a branch, then the flags' restore.
+
+Nothing else reads the PC while a block runs: each way out of a block stores
+its own. The calls from recompiled code that can raise a guest exception (the
+memory slow paths, LDM and STM's, the exclusives) store their instruction's
+PC first; the core state had the block's start there before.
+EKA2L1_12L1R_FULL_ENTRY=1 gives the old entry.
+---
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |  5 +++
+ src/emu/cpu/src/12l1r/block_gen.cpp           | 43 +++++++++++++------
+ src/emu/cpu/src/12l1r/visit_session.cpp       | 18 +++++++-
+ 3 files changed, 51 insertions(+), 15 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index c246fac9c..b5689ea52 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -172,6 +172,11 @@ namespace eka2l1::arm::r12l1 {
+         void sync_state();
+         void finalize();
+ 
++        // Code for after the block's end, out of line (finalize emits it)
++        void add_far_code(std::function<void()> code) {
++            far_code_.push_back(std::move(code));
++        }
++
+         bool vfp_vectorize(const bool sz, common::armgen::arm_reg vd, common::armgen::arm_reg vn,
+                                 common::armgen::arm_reg vm, const std::uint32_t custom_dest_flags,
+                                 vfp_vectorize_emit_func func);
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index 73dca6e0e..e87a3e485 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -905,24 +905,41 @@ namespace eka2l1::arm::r12l1 {
+         begin_write(512);
+ #endif
+ 
+-        emit_pc_flush(addr);
++        // Out of cycles: should_break set and the PC at this block's start, then the dispatcher, which stops the run.
++        // That way out is out of line, after the block's code. The PC isn't stored at each entry: nothing reads it
++        // while a block runs (each way out of the block stores its own, and calls that can raise a guest exception
++        // store their instruction's). EKA2L1_12L1R_FULL_ENTRY=1: the PC stored and the way out inline, as before.
++        static const bool full_entry = []() {
++            const char *value = std::getenv("EKA2L1_12L1R_FULL_ENTRY");
++            return value && (value[0] == '1');
++        }();
+ 
+-        // Emit the check if we should go outside and stop running
+-        // Check if we are out of cycles, set the should_break if we should stop and
+-        // return to dispatch
+-        CMP(TICKS_REG, 0);
++        if (full_entry) {
++            emit_pc_flush(addr);
++            CMP(TICKS_REG, 0);
+ 
+-        set_cc(common::CC_LE);
++            set_cc(common::CC_LE);
+ 
+-        {
+-            // Set should break and return to dispatch
+-            MOVI2R(ALWAYS_SCRATCH1, 1);
+-            STR(ALWAYS_SCRATCH1, CORE_STATE_REG, offsetof(core_state, should_break_));
++            {
++                MOVI2R(ALWAYS_SCRATCH1, 1);
++                STR(ALWAYS_SCRATCH1, CORE_STATE_REG, offsetof(core_state, should_break_));
+ 
+-            B(dispatch_ent_for_block_);
+-        }
++                B(dispatch_ent_for_block_);
++            }
+ 
+-        set_cc(common::CC_AL);
++            set_cc(common::CC_AL);
++        } else {
++            CMP(TICKS_REG, 0);
++            const common::armgen::fixup_branch out_of_cycles = B_CC(common::CC_LE);
++
++            visitor->add_far_code([this, addr, out_of_cycles]() {
++                set_jump_target(out_of_cycles);
++                emit_pc_flush(addr);
++                MOVI2R(ALWAYS_SCRATCH1, 1);
++                STR(ALWAYS_SCRATCH1, CORE_STATE_REG, offsetof(core_state, should_break_));
++                B(dispatch_ent_for_block_);
++            });
++        }
+ 
+         // Restore CPSR here.
+         visitor->emit_cpsr_restore_nzcvq();
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index 3bf566050..c05d7d1af 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -973,11 +973,15 @@ namespace eka2l1::arm::r12l1 {
+ 
+         std::uint32_t list_flags = list | (load ? (1 << 16) : 0) | ((skip_base ? base_index : 16) << 17);
+ 
++        const vaddress access_pc = crr_block_->current_address();
+         far_code_.push_back([this, to_slow, to_slow_across, done, host, pc_value, list_flags, pc_store,
+-                                cache_at_branch, cache_at_done]() mutable {
++                                cache_at_branch, cache_at_done, access_pc]() mutable {
+             big_block_->set_jump_target(to_slow);
+             big_block_->set_jump_target(to_slow_across);
+ 
++            // The instruction's PC, for a guest exception the call may raise (R0 is free: the lookup's)
++            big_block_->emit_pc_flush(access_pc);
++
+             cache_at_branch.flush_all();
+ 
+             if (host != common::armgen::R1) {
+@@ -1569,10 +1573,14 @@ namespace eka2l1::arm::r12l1 {
+         // The slow path, for a TLB miss, is emitted after the block's end (finalize), where it stays out of the
+         // instruction cache's way, and comes back here. It runs with the registers as they are at this point.
+         const std::uint8_t *slow_path_return = big_block_->get_code_pointer();
++        const vaddress access_pc = crr_block_->current_address();
+         far_code_.push_back([this, to_slow_path, slow_path_return, read, bit_count, is_signed, base_mapped,
+-                                target_mapped, target_mapped_2]() {
++                                target_mapped, target_mapped_2, access_pc]() {
+             big_block_->set_jump_target(to_slow_path);
+ 
++            // The access's PC, for a guest exception the call may raise (R0 is free: the lookup's)
++            big_block_->emit_pc_flush(access_pc);
++
+             // Here we fallback to old friend. hmmmm
+             // Calculate the address
+             big_block_->PUSH(4, common::armgen::R1, common::armgen::R2, common::armgen::R3, common::armgen::R12);
+@@ -1756,6 +1764,9 @@ namespace eka2l1::arm::r12l1 {
+         const std::uint8_t bit_count, common::armgen::arm_reg dest2) {
+         emit_cpsr_update_nzcvq();
+ 
++        // The instruction's PC, for a guest exception the call may raise
++        big_block_->emit_pc_flush(crr_block_->current_address());
++
+         // Set exclusive state
+         big_block_->MOV(ALWAYS_SCRATCH1, 1);
+         big_block_->STR(ALWAYS_SCRATCH1, CORE_STATE_REG, offsetof(core_state, exclusive_state_));
+@@ -1812,6 +1823,9 @@ namespace eka2l1::arm::r12l1 {
+         common::armgen::arm_reg base, const std::uint8_t bitcount, common::armgen::arm_reg source_extra) {
+         emit_cpsr_update_nzcvq();
+ 
++        // The instruction's PC, for a guest exception the call may raise
++        big_block_->emit_pc_flush(crr_block_->current_address());
++
+         common::armgen::arm_reg status_mapped = reg_supplier_.map(status, ALLOCATE_FLAG_DIRTY);
+         big_block_->MOV(status_mapped, 0);
+ 

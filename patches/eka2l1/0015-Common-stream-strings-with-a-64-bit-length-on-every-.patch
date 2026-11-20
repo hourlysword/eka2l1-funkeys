@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Tue, 27 Oct 2026 08:18:27 -0400
+Subject: [PATCH] Common: stream strings with a 64-bit length on every host
+
+ro_stream::read_string() and wo_stream::write_string() stored the
+length as a std::size_t: 8 bytes on a 64-bit host, 4 on a 32-bit one.
+A data folder written by a 64-bit build (a PC) crashed a 32-bit one (the
+FunKey's ARM build): the message server's MTM list ("Mtm Registry v2")
+was read with 4-byte lengths, the second length came from the text of a
+path, and resizing a string to 825 million characters threw
+std::bad_alloc while the phone booted.
+
+The length is now a std::uint64_t everywhere, the format 64-bit builds
+already write, so their existing files read as before. A length longer
+than what is left of the stream gives an empty string and leaves the
+stream at its end instead of a huge allocation.
+---
+ src/emu/common/include/common/buffer.h | 24 ++++++++++++++++++------
+ 1 file changed, 18 insertions(+), 6 deletions(-)
+
+diff --git a/src/emu/common/include/common/buffer.h b/src/emu/common/include/common/buffer.h
+index 3d003845c..540308404 100644
+--- a/src/emu/common/include/common/buffer.h
++++ b/src/emu/common/include/common/buffer.h
+@@ -61,12 +61,14 @@ namespace eka2l1 {
+         public:
+             virtual std::uint64_t write(const void *buf, const std::uint64_t write_size) = 0;
+ 
++            // The length is 64 bits wide on every host, as std::size_t is on the 64-bit ones: a file written by a
++            // 64-bit build reads the same on a 32-bit one (an ARM handheld given a PC's data folder), and back.
+             template <typename T>
+             void write_string(const std::basic_string<T> &str) {
+-                const std::size_t len = str.length();
++                const std::uint64_t len = str.length();
+ 
+                 write(&len, sizeof(len));
+-                write(&str[0], static_cast<std::uint32_t>(len) * sizeof(T));
++                write(str.data(), len * sizeof(T));
+             }
+ 
+             virtual bool write_text(const std::string &str) {
+@@ -79,15 +81,25 @@ namespace eka2l1 {
+         public:
+             virtual std::uint64_t read(void *buf, const std::uint64_t read_size) = 0;
+ 
++            // See write_string(). A length longer than what is left of the stream (a corrupt file, or one written
++            // with the old host-sized length) gives an empty string and leaves the stream at its end, instead of
++            // an allocation of up to 4 GB.
+             template <typename T>
+             std::basic_string<T> read_string() {
+                 std::basic_string<T> str;
+-                std::size_t len;
++                std::uint64_t len = 0;
+ 
+-                read(&len, sizeof(len));
+-                str.resize(len);
++                if (read(&len, sizeof(len)) != sizeof(len)) {
++                    return str;
++                }
++
++                if (len > left() / sizeof(T)) {
++                    seek(0, seek_where::end);
++                    return str;
++                }
+ 
+-                read(&str[0], static_cast<std::uint32_t>(len) * sizeof(T));
++                str.resize(static_cast<std::size_t>(len));
++                read(&str[0], len * sizeof(T));
+ 
+                 return str;
+             }

@@ -1,0 +1,49 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Stand-in for FunKey-OS's powerdown: as the real one, but it logs into
+# /tmp/funkey-os.log instead of powering off.
+#   schedule <delay>  sends SIGUSR1 to the recorded PID, then powers off ("now")
+#                     <delay> seconds later, unless it is killed meanwhile
+#                     (`pkill -f "powerdown schedule"`, which a program that
+#                     takes the power-off over does, or `powerdown handle`)
+#   handle            kills the scheduled power-offs
+#   now               lists the files it has open (FunKey-OS remounts the SD
+#                     card read-only next, which a file left open for writing
+#                     prevents), syncs, and marks the system as powering off
+#                     (/run/rebooting): the VM's init then cuts the power
+log=/tmp/funkey-os.log
+up() { cut -d' ' -f1 /proc/uptime; }
+now() {
+	echo "$(up) powerdown now (PID $$): open: $(ls -l /proc/$$/fd | sed -n 's/.* \([0-9]*\) -> /\1:/p' | tr '\n' ' ')" >> "$log"
+	sync
+	touch /run/rebooting
+	echo "$(up) powerdown now: synced, powering off" >> "$log"
+}
+case "$1" in
+	schedule)
+		pid="$(cat /var/run/funkey.pid 2>/dev/null)"
+		echo "$(up) powerdown schedule $2: kill -USR1 $pid" >> "$log"
+		kill -USR1 "$pid" > /dev/null 2>&1
+		sleep "$2"
+		echo "$(up) powerdown schedule: NOT cancelled after $2 s" >> "$log"
+		now
+		;;
+	handle)
+		echo "$(up) powerdown handle (PID $$)" >> "$log"
+		# As `pkill -f "powerdown schedule"` (Debian's static busybox has no
+		# pkill): one ps, so that it costs no more than pkill.
+		ps -o pid,args | while read -r pid args; do
+			case "$args" in
+				*"powerdown schedule"*)
+					kill "$pid" 2> /dev/null && echo "$(up) powerdown handle: killed $pid" >> "$log" ;;
+			esac
+		done
+		;;
+	now)
+		now
+		;;
+	*)
+		echo "usage: powerdown now|handle|schedule <delay>" >&2
+		exit 1
+		;;
+esac

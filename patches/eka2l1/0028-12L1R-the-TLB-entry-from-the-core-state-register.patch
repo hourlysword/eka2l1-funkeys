@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Wed, 28 Oct 2026 20:39:41 -0400
+Subject: [PATCH] 12L1R: the TLB entry from the core state register
+
+The TLB lies at a fixed distance from the core state (both are members of
+r12l1_core), and CORE_STATE_REG holds the core state's address in all
+recompiled code. A lookup now forms the entry's address as CORE_STATE_REG
+plus the index times 16 and folds the distance into the loads' immediate
+offsets, instead of loading the TLB's address as an immediate (MOVW and
+MOVT): two instructions fewer an access. Were the distance ever too large
+for a load's offset, the immediate is still used.
+---
+ src/emu/cpu/include/cpu/12l1r/block_gen.h     |  3 ++
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |  3 ++
+ src/emu/cpu/src/12l1r/block_gen.cpp           |  5 +++
+ src/emu/cpu/src/12l1r/visit_session.cpp       | 37 +++++++++++++------
+ 4 files changed, 36 insertions(+), 12 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/block_gen.h b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+index 59e9aeaf2..622291d7a 100644
+--- a/src/emu/cpu/include/cpu/12l1r/block_gen.h
++++ b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+@@ -148,5 +148,8 @@ namespace eka2l1::arm::r12l1 {
+ 
+         // The TLB the recompiled code looks guest addresses up in: the core's, fixed for its life
+         const void *tlb_entries() const;
++
++        // The TLB's distance from the core state CORE_STATE_REG points at (both are the core's members)
++        std::int32_t tlb_offset_from_core_state() const;
+     };
+ }
+\ No newline at end of file
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index f2927bed9..350d85ef1 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -81,6 +81,9 @@ namespace eka2l1::arm::r12l1 {
+         common::armgen::arm_reg emit_address_lookup(common::armgen::arm_reg base, const bool for_read,
+             std::uint8_t **lookup_route = nullptr);
+ 
++        // ALWAYS_SCRATCH1 = base's TLB entry, less the returned offset (for the entry's loads to add); temp may be used
++        std::int32_t emit_tlb_entry_address(common::armgen::arm_reg base, common::armgen::arm_reg temp);
++
+         // For a single access: the page's host offset in the returned register, the hit (EQ) or miss (NE) in the flags
+         common::armgen::arm_reg emit_address_offset_lookup(common::armgen::arm_reg base, const bool for_read);
+ 
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index 371049b2e..1fd7efb1a 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -302,6 +302,11 @@ namespace eka2l1::arm::r12l1 {
+         return parent_->mem_cache_.entries;
+     }
+ 
++    std::int32_t dashixiong_block::tlb_offset_from_core_state() const {
++        return static_cast<std::int32_t>(reinterpret_cast<const std::uint8_t *>(parent_->mem_cache_.entries)
++            - reinterpret_cast<const std::uint8_t *>(&parent_->jit_state_));
++    }
++
+     void dashixiong_block::flush_range(const vaddress start, const vaddress end) {
+         cache_.flush_range(start, end);
+     }
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index d28654b14..c3c8e04a1 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -158,6 +158,24 @@ namespace eka2l1::arm::r12l1 {
+         LOG_TRACE(CPU_12L1R, "Print debug: 0x{:X}", val);
+     }
+ 
++    std::int32_t visit_session::emit_tlb_entry_address(common::armgen::arm_reg base, common::armgen::arm_reg temp) {
++        // The TLB lies at a fixed distance from the core state (both are the core's members), so the entry is
++        // CORE_STATE_REG plus the index times 16, and the distance goes into the loads' immediate offsets: one
++        // instruction, where the TLB's address as an immediate took two more. Were the distance ever too large for a
++        // load's offset, the address is an immediate as before.
++        const std::int32_t distance = big_block_->tlb_offset_from_core_state();
++        big_block_->UBFX(ALWAYS_SCRATCH1, base, CPAGE_BITS, TLB_LOOKUP_BIT_COUNT);
++
++        if ((distance >= 0) && (distance + static_cast<std::int32_t>(sizeof(tlb_entry)) <= 4095)) {
++            big_block_->ADD(ALWAYS_SCRATCH1, CORE_STATE_REG, common::armgen::operand2(ALWAYS_SCRATCH1, common::armgen::ST_LSL, 4));
++            return distance;
++        }
++
++        big_block_->MOVI2R(temp, reinterpret_cast<std::uint32_t>(big_block_->tlb_entries()));
++        big_block_->ADD(ALWAYS_SCRATCH1, temp, common::armgen::operand2(ALWAYS_SCRATCH1, common::armgen::ST_LSL, 4));
++        return 0;
++    }
++
+     common::armgen::arm_reg visit_session::emit_address_lookup(common::armgen::arm_reg base, const bool for_read,
+         std::uint8_t **lookup_route) {
+         static_assert(sizeof(tlb_entry) == 16);
+@@ -169,22 +187,19 @@ namespace eka2l1::arm::r12l1 {
+             *lookup_route = big_block_->get_writeable_code_ptr();
+         }
+ 
+-        // The entry. The TLB belongs to the core and stays where it is, so its address is an immediate rather than a
+-        // load from the core state; the index is the page number's low bits.
+-        big_block_->UBFX(ALWAYS_SCRATCH1, base, CPAGE_BITS, TLB_LOOKUP_BIT_COUNT);
+-        big_block_->MOVI2R(final_addr, reinterpret_cast<std::uint32_t>(big_block_->tlb_entries()));
+-        big_block_->ADD(ALWAYS_SCRATCH1, final_addr, common::armgen::operand2(ALWAYS_SCRATCH1, common::armgen::ST_LSL, 4));
++        // The entry: the index is the page number's low bits.
++        const std::uint32_t entry_offset = static_cast<std::uint32_t>(emit_tlb_entry_address(base, final_addr));
+ 
+         // The tag is the page's address, or TLB_INVALID_ADDR, which is no page's address: compared whole, an empty or
+         // forbidding slot never matches, and a matching one always has its host page (the MMU fills only those), so
+         // the host address needs no test of its own.
+         big_block_->LSR(ALWAYS_SCRATCH2, base, CPAGE_BITS);
+-        big_block_->LDR(final_addr, ALWAYS_SCRATCH1, offset_to_load);
++        big_block_->LDR(final_addr, ALWAYS_SCRATCH1, entry_offset + offset_to_load);
+         big_block_->CMP(final_addr, common::armgen::operand2(ALWAYS_SCRATCH2, common::armgen::ST_LSL, CPAGE_BITS));
+ 
+         // A hit: the guest address plus the page's host offset. A miss: 0, for the caller's slow path. No branches.
+         big_block_->set_cc(common::CC_EQ);
+-        big_block_->LDR(final_addr, ALWAYS_SCRATCH1, offsetof(tlb_entry, host_offset));
++        big_block_->LDR(final_addr, ALWAYS_SCRATCH1, entry_offset + offsetof(tlb_entry, host_offset));
+         big_block_->ADD(final_addr, final_addr, base);
+         big_block_->set_cc(common::CC_NEQ);
+         big_block_->MOV(final_addr, 0);
+@@ -201,14 +216,12 @@ namespace eka2l1::arm::r12l1 {
+         // the load or store to use as its register offset ([guest address, offset] is the host address), and the hit
+         // or miss in the flags: EQ a hit, NE a miss. The address isn't added and a miss isn't zeroed: two instructions
+         // fewer, and the caller branches on the compare itself.
+-        big_block_->UBFX(ALWAYS_SCRATCH1, base, CPAGE_BITS, TLB_LOOKUP_BIT_COUNT);
+-        big_block_->MOVI2R(offset_reg, reinterpret_cast<std::uint32_t>(big_block_->tlb_entries()));
+-        big_block_->ADD(ALWAYS_SCRATCH1, offset_reg, common::armgen::operand2(ALWAYS_SCRATCH1, common::armgen::ST_LSL, 4));
++        const std::uint32_t entry_offset = static_cast<std::uint32_t>(emit_tlb_entry_address(base, offset_reg));
+         big_block_->LSR(ALWAYS_SCRATCH2, base, CPAGE_BITS);
+-        big_block_->LDR(offset_reg, ALWAYS_SCRATCH1, offset_to_load);
++        big_block_->LDR(offset_reg, ALWAYS_SCRATCH1, entry_offset + offset_to_load);
+         big_block_->CMP(offset_reg, common::armgen::operand2(ALWAYS_SCRATCH2, common::armgen::ST_LSL, CPAGE_BITS));
+         big_block_->set_cc(common::CC_EQ);
+-        big_block_->LDR(offset_reg, ALWAYS_SCRATCH1, offsetof(tlb_entry, host_offset));
++        big_block_->LDR(offset_reg, ALWAYS_SCRATCH1, entry_offset + offsetof(tlb_entry, host_offset));
+         big_block_->set_cc(common::CC_AL);
+ 
+         return offset_reg;

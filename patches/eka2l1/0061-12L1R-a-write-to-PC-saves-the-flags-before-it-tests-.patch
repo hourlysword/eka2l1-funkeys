@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Mon, 9 Nov 2026 17:54:43 -0500
+Subject: [PATCH] 12L1R: a write to PC saves the flags before it tests the
+ address
+
+A BX, a BLX through a register and a load of PC write PC with interworking:
+the address's low bit tested (TST) to set the T bit, then the guest's flags
+saved from the host flags if the block had set them. The test had overwritten
+them by then: a function ending in a compare and BX LR returned with the
+TST's N, Z, C and V. The flags are saved first now. The calling convention
+keeps the flags out of calls and returns, so compiled code doesn't rely on
+them; the differential test's calls through import stubs (added with the stub
+links) found it.
+---
+ src/emu/cpu/src/12l1r/visit_session.cpp | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index ab8d522bc..d3f32fd12 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -1260,11 +1260,12 @@ namespace eka2l1::arm::r12l1 {
+     }
+ 
+     void visit_session::emit_pc_write_exchange(common::armgen::arm_reg reg) {
+-        big_block_->emit_pc_write_exchange(reg);
+-
+-        // Update here to prevent trashing PC reg
++        // The guest's flags saved first: the write tests the address's low bit, which overwrites the host flags. (reg
++        // is never ALWAYS_SCRATCH1 or 2, which the save uses: the callers' registers are the cache's.)
+         if (cpsr_ever_updated_)
+             emit_cpsr_update_nzcvq();
++
++        big_block_->emit_pc_write_exchange(reg);
+     }
+ 
+     void visit_session::emit_pc_write(common::armgen::arm_reg reg) {

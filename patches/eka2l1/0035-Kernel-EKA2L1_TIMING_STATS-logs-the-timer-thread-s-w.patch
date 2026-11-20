@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Thu, 29 Oct 2026 03:23:01 -0400
+Subject: [PATCH] Kernel: EKA2L1_TIMING_STATS logs the timer thread's wakeups
+ and events
+
+With EKA2L1_TIMING_STATS set, the ntimer counts its thread's wakeups, the
+events it fires and the schedulings that wake it, by event type, and logs
+them every 5 s ("Timer: N wakeups/s; events fired/wakes asked a second: ...").
+It showed what wakes the timer in Game A's 3D scenes: guest threads' sleeps
+ending (SchedulerWakeUpThread, about 115 a second on the console), guest
+timers (75) and the window server's animation events (25). Off, it costs a
+test per wakeup.
+---
+ src/emu/kernel/include/kernel/timing.h | 11 +++++
+ src/emu/kernel/src/timing.cpp          | 59 ++++++++++++++++++++++++++
+ 2 files changed, 70 insertions(+)
+
+diff --git a/src/emu/kernel/include/kernel/timing.h b/src/emu/kernel/include/kernel/timing.h
+index 36fbd019e..38dd076dc 100644
+--- a/src/emu/kernel/include/kernel/timing.h
++++ b/src/emu/kernel/include/kernel/timing.h
+@@ -84,6 +84,17 @@ namespace eka2l1 {
+         common::high_resolution_timer_period_guard res_guard_;
+         realtime_level acc_level_;
+ 
++        // EKA2L1_TIMING_STATS: the timer thread's wakeups, the events fired and the schedulings that woke it, by event
++        // type, logged every 5 s (counted under lock_, but for the wakeups)
++        bool stats_ = false;
++        std::uint64_t stats_wakeups_ = 0;
++        std::uint64_t stats_since_ = 0;
++        std::vector<std::uint32_t> stats_fired_;
++        std::vector<std::uint32_t> stats_woken_;
++
++        void stats_count(std::vector<std::uint32_t> &counts, const int event_type);
++        void stats_wakeup();
++
+     protected:
+         void loop();
+         void wipeout();
+diff --git a/src/emu/kernel/src/timing.cpp b/src/emu/kernel/src/timing.cpp
+index 377698c13..ff9d4996d 100644
+--- a/src/emu/kernel/src/timing.cpp
++++ b/src/emu/kernel/src/timing.cpp
+@@ -27,6 +27,7 @@
+ #include <kernel/timing.h>
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <mutex>
+ #include <thread>
+ #include <vector>
+@@ -40,6 +41,52 @@ namespace eka2l1 {
+ 
+         teletimer_ = common::make_teletimer(cpu_hz);
+         set_realtime_level(realtime_level_mid);
++
++        stats_ = std::getenv("EKA2L1_TIMING_STATS") != nullptr;
++    }
++
++    void ntimer::stats_count(std::vector<std::uint32_t> &counts, const int event_type) {
++        if ((event_type >= 0) && (static_cast<std::size_t>(event_type) >= counts.size())) {
++            counts.resize(event_type + 1, 0);
++        }
++
++        if (event_type >= 0) {
++            counts[event_type]++;
++        }
++    }
++
++    void ntimer::stats_wakeup() {
++        stats_wakeups_++;
++
++        const std::uint64_t now = common::get_current_utc_time_in_microseconds_since_epoch();
++        if (stats_since_ == 0) {
++            stats_since_ = now;
++            return;
++        }
++
++        if (now - stats_since_ < 5000000) {
++            return;
++        }
++
++        const double seconds = static_cast<double>(now - stats_since_) / 1000000.0;
++        std::string line;
++        {
++            const std::lock_guard<std::mutex> guard(lock_);
++            for (std::size_t i = 0; i < event_types_.size(); i++) {
++                const std::uint32_t fired = (i < stats_fired_.size()) ? stats_fired_[i] : 0;
++                const std::uint32_t woken = (i < stats_woken_.size()) ? stats_woken_[i] : 0;
++                if (fired || woken) {
++                    line += fmt::format(" {} {:.0f}/{:.0f}", event_types_[i].name, fired / seconds, woken / seconds);
++                }
++            }
++
++            stats_fired_.assign(stats_fired_.size(), 0);
++            stats_woken_.assign(stats_woken_.size(), 0);
++        }
++
++        LOG_INFO(KERNEL, "Timer: {:.0f} wakeups/s; events fired/wakes asked a second:{}", stats_wakeups_ / seconds, line);
++        stats_wakeups_ = 0;
++        stats_since_ = now;
+     }
+ 
+     ntimer::~ntimer() {
+@@ -119,6 +166,10 @@ namespace eka2l1 {
+ 
+         while (!should_stop_) {
+             while (!should_stop_ && !should_paused_) {
++                if (stats_) {
++                    stats_wakeup();
++                }
++
+                 const std::optional<std::uint64_t> next_microseconds = advance();
+ 
+                 if ((next_microseconds.has_value()) && (acc_level_ < realtime_level_high)) {
+@@ -159,6 +210,10 @@ namespace eka2l1 {
+             event evt = std::move(events_.back());
+             events_.pop_back();
+ 
++            if (stats_) {
++                stats_count(stats_fired_, evt.event_type);
++            }
++
+             std::stable_sort(events_.begin(), events_.end(), [](const event &lhs, const event &rhs) {
+                 return lhs.event_time > rhs.event_time;
+             });
+@@ -201,6 +256,10 @@ namespace eka2l1 {
+         });
+ 
+         if (should_nof) {
++            if (stats_) {
++                stats_count(stats_woken_, event_type);
++            }
++
+             new_event_evt_.set();
+         }
+     }

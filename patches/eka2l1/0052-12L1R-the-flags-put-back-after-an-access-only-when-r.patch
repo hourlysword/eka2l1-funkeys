@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Fri, 30 Oct 2026 03:22:21 -0400
+Subject: [PATCH] 12L1R: the flags put back after an access only when read
+
+A guest load or store's TLB lookup overwrites the host flags, which hold the
+guest's; they were put back from CPSR_REG unless the next instruction was
+another single access, and always after an LDM or STM and a stack run's
+prologue. A scan of the next ARM instructions now skips that whenever none
+reads the flags before one sets N, Z, C and V from its result alone (CMP,
+CMN, ADDS, SUBS, RSBS) or the block ends by an unconditional branch (the next
+block restores them itself). Anything not understood, a condition, or a
+flag-setting instruction that keeps some flags (the logical ones keep V)
+keeps the restore. A stretch of another condition puts them back first, and a
+translation that sets the flags clears the need.
+EKA2L1_12L1R_FLAGS_SCAN=0 looks at the next instruction only, as before.
+---
+ src/emu/cpu/include/cpu/12l1r/block_gen.h     |  7 ++
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |  8 ++
+ src/emu/cpu/src/12l1r/block_gen.cpp           | 86 +++++++++++++++++++
+ src/emu/cpu/src/12l1r/visit_session.cpp       | 34 ++++----
+ 4 files changed, 118 insertions(+), 17 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/block_gen.h b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+index 6fe62fc9c..98e726f81 100644
+--- a/src/emu/cpu/include/cpu/12l1r/block_gen.h
++++ b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+@@ -157,6 +157,13 @@ namespace eka2l1::arm::r12l1 {
+         // translates (neither reads the host flags before its own compares overwrite them); false if unreadable
+         bool is_arm_memory_access(const vaddress addr);
+ 
++        // Whether the guest's flags are dead after the ARM instruction at addr: from the next instruction on, none reads
++        // them before one sets N, Z, C and V from its result alone (CMP, CMN, ADDS, SUBS, RSBS) or the block ends by an
++        // unconditional branch (the next block takes them from CPSR_REG). Conservative: false for an instruction not
++        // understood, a conditional one, a flag-setting one that keeps some flags, or past a few instructions.
++        // EKA2L1_12L1R_FLAGS_SCAN=0: true only when the next instruction is an access (what was done before).
++        bool arm_flags_dead_after(const vaddress addr);
++
+         // The guest code word at addr, as the recompiler reads code; false if unreadable
+         bool read_code_word(const vaddress addr, std::uint32_t &word);
+ 
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index b5689ea52..b0aca40ff 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -154,6 +154,10 @@ namespace eka2l1::arm::r12l1 {
+ 
+         void emit_cpsr_update_nzcvq();
+         void emit_cpsr_restore_nzcvq();
++
++        // After a lookup overwrote the host flags: the guest's put back from CPSR_REG, unless (in ARM code) nothing
++        // reads them before an instruction sets them all anew or the block ends (dashixiong_block::arm_flags_dead_after)
++        void emit_cpsr_restore_if_read();
+         void emit_cpsr_update_sel(const bool nzcvq = true);
+         void emit_cpsr_restore_sel(const bool nzcvq = true);
+         void emit_fpscr_save();
+@@ -187,6 +191,10 @@ namespace eka2l1::arm::r12l1 {
+         void cpsr_nzcvq_changed() {
+             cond_modified_ = true;
+             cpsr_ever_updated_ = true;
++
++            // The host flags hold the guest's new ones (only a translation that sets them all comes after an access
++            // left them, arm_flags_dead_after): nothing to put back from CPSR_REG, which is the older copy now
++            host_flags_clobbered_ = false;
+         }
+ 
+         void cpsr_ge_changed() {
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index e87a3e485..1498ab4de 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -431,6 +431,92 @@ namespace eka2l1::arm::r12l1 {
+         return pc_loaded;
+     }
+ 
++    bool dashixiong_block::arm_flags_dead_after(const vaddress addr) {
++        static const bool scan = []() {
++            const char *value = std::getenv("EKA2L1_12L1R_FLAGS_SCAN");
++            return !value || (value[0] != '0');
++        }();
++
++        if (!scan) {
++            return is_arm_memory_access(addr + 4);
++        }
++
++        static constexpr std::uint32_t SCAN_LIMIT = 24;
++
++        vaddress at = addr + 4;
++        for (std::uint32_t i = 0; i < SCAN_LIMIT; i++, at += 4) {
++            std::uint32_t inst = 0;
++            if (!parent_->read_code(at, &inst)) {
++                return false;
++            }
++
++            // A condition reads the flags (and the unconditional space isn't looked into)
++            if ((inst >> 28) != 0xE) {
++                return false;
++            }
++
++            // Loads and stores read none (should one load PC, the block ends there and the next restores them)
++            if (is_arm_memory_access(at)) {
++                continue;
++            }
++
++            const std::uint32_t op = (inst >> 25) & 0b111;
++
++            // B, BL: the block ends, and the next block starts by restoring them from CPSR_REG. BX, BLX alike.
++            if ((op == 0b101) || ((inst & 0x0FFFFFD0) == 0x012FFF10)) {
++                return true;
++            }
++
++            if ((op != 0b000) && (op != 0b001)) {
++                return false;
++            }
++
++            if ((op == 0b000) && ((inst & 0x90) == 0x90)) {
++                // MUL, MLA, UMULL, UMLAL, SMULL, SMLAL without S touch no flags; with S they keep C and V. SWP and the
++                // exclusives aren't looked into.
++                if (((inst & 0x0FC000F0) == 0x00000090) || ((inst & 0x0F8000F0) == 0x00800090)) {
++                    if (inst & (1 << 20)) {
++                        return false;
++                    }
++                    continue;
++                }
++                return false;
++            }
++
++            if ((inst & 0x01900000) == 0x01000000) {
++                // The miscellaneous space (MRS, MSR, CLZ, the saturating and halfword multiplies...): CLZ alone
++                if ((op == 0b000) && ((inst & 0x0FFF0FF0) == 0x016F0F10)) {
++                    continue;
++                }
++                return false;
++            }
++
++            const std::uint32_t opcode = (inst >> 21) & 0xF;
++            const bool sets_flags = (inst & (1 << 20)) != 0;
++            const std::uint32_t rd = (inst >> 12) & 0xF;
++
++            // ADC, SBC, RSC read C; so does an RRX operand (ROR #0 by an immediate)
++            const bool rrx = (op == 0b000) && !(inst & (1 << 4)) && (((inst >> 5) & 3) == 3) && (((inst >> 7) & 0x1F) == 0);
++            if ((opcode == 5) || (opcode == 6) || (opcode == 7) || rrx) {
++                return false;
++            }
++
++            // A write of PC isn't looked into (with S it copies the SPSR)
++            if ((rd == 15) && (opcode != 8) && (opcode != 9) && (opcode != 10) && (opcode != 11)) {
++                return false;
++            }
++
++            if (!sets_flags) {
++                continue;
++            }
++
++            // SUB, RSB, ADD, CMP, CMN with S: N, Z, C and V all from the result. The logical ones keep V.
++            return (opcode == 2) || (opcode == 3) || (opcode == 4) || (opcode == 10) || (opcode == 11);
++        }
++
++        return false;
++    }
++
+     bool dashixiong_block::is_arm_memory_access(const vaddress addr) {
+         std::uint32_t inst = 0;
+         if (!parent_->read_code(addr, &inst)) {
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index c05d7d1af..d483ba847 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -714,8 +714,8 @@ namespace eka2l1::arm::r12l1 {
+             big_block_->emit_return_to_dispatch(crr_block_, false);
+         });
+ 
+-        // The flags back, whatever comes next: the run's accesses leave them alone
+-        emit_cpsr_restore_nzcvq();
++        // The flags back if read: the run's accesses leave them alone
++        emit_cpsr_restore_if_read();
+ 
+         reg_supplier_.release_spill_lock(common::armgen::R13);
+         if (offset_reg != common::armgen::INVALID_REG) {
+@@ -853,6 +853,15 @@ namespace eka2l1::arm::r12l1 {
+         emit_cpsr_restore_sel(true);
+     }
+ 
++    void visit_session::emit_cpsr_restore_if_read() {
++        if (!crr_block_->thumb_ && big_block_->arm_flags_dead_after(crr_block_->current_address())) {
++            // Should the next instruction be of another condition, its stretch puts them back first (open_region)
++            host_flags_clobbered_ = true;
++        } else {
++            emit_cpsr_restore_nzcvq();
++        }
++    }
++
+     void visit_session::emit_cpsr_restore_sel(const bool nzcvq) {
+         big_block_->_MSR(nzcvq, false, CPSR_REG);
+         host_flags_clobbered_ = false;
+@@ -1012,7 +1021,7 @@ namespace eka2l1::arm::r12l1 {
+         reg_supplier_.done_scratching_this(host);
+         reg_supplier_.release_spill_lock(base);
+ 
+-        emit_cpsr_restore_nzcvq();
++        emit_cpsr_restore_if_read();
+ 
+         if (loads_pc) {
+             big_block_->emit_pc_write_exchange(pc_value);
+@@ -1713,20 +1722,11 @@ namespace eka2l1::arm::r12l1 {
+         }
+ 
+         // The lookup's compare overwrote the host flags, which hold the guest's: they are put back from CPSR_REG.
+-        // Unless the next instruction is a load or store too (in ARM code): it doesn't read them, only overwrites them
+-        // again, and nothing emitted before it reads them; and should the block end before it, the next block starts
+-        // by restoring them from CPSR_REG. Not an access of the stack run being translated, though: those leave the
+-        // flags alone (a run's prologue, which overwrites them too, puts them back itself).
+-        const vaddress next_address = crr_block_->current_address() + 4;
+-        const bool next_overwrites_flags = !crr_block_->thumb_ && big_block_->is_arm_memory_access(next_address)
+-            && !in_stack_run(next_address);
+-
+-        if (!next_overwrites_flags) {
+-            emit_cpsr_restore_nzcvq();
+-        } else {
+-            // Should the next instruction be of another condition, its stretch puts them back first (open_region)
+-            host_flags_clobbered_ = true;
+-        }
++        // Unless (in ARM code) nothing reads them before an instruction sets them all anew, or the block ends: should
++        // it end before, the next block starts by restoring them from CPSR_REG; and a stretch of another condition
++        // first puts them back (open_region). The accesses in between read none: another one's lookup overwrites them
++        // again, a stack run's access leaves them alone.
++        emit_cpsr_restore_if_read();
+ 
+         bool block_cont = true;
+ 

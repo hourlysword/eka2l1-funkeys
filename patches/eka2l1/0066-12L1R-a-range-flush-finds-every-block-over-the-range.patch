@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Sun, 15 Nov 2026 23:49:00 -0500
+Subject: [PATCH] 12L1R: a range flush finds every block over the range
+
+block_cache::flush_range looked at the blocks starting in the range and at
+the one block before it, as PPSSPP's cache does. 12L1R's blocks overlap (one
+starts in the middle of another's code), and once blocks go on past branches
+they grow longer: a block that started further below the range and ran into
+it was missed, its code kept after the guest's had changed.
+
+A block now covers at most MAX_BLOCK_SIZE bytes of guest code (4 KB: the
+translator ends one there as at any instruction that goes on, by a link to the
+next), and the flush looks that far below the range.
+---
+ src/emu/cpu/include/cpu/12l1r/block_cache.h   |  4 +++
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |  4 +++
+ src/emu/cpu/src/12l1r/block_cache.cpp         | 34 +++++++------------
+ src/emu/cpu/src/12l1r/block_gen.cpp           |  2 +-
+ src/emu/cpu/src/12l1r/visit_session.cpp       |  6 ++++
+ 5 files changed, 28 insertions(+), 22 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/block_cache.h b/src/emu/cpu/include/cpu/12l1r/block_cache.h
+index 4e721be8a..1031420e2 100644
+--- a/src/emu/cpu/include/cpu/12l1r/block_cache.h
++++ b/src/emu/cpu/include/cpu/12l1r/block_cache.h
+@@ -30,6 +30,10 @@
+ #include <vector>
+ 
+ namespace eka2l1::arm::r12l1 {
++    // The most guest code a block covers, in bytes: the translator ends a block before it grows larger, and a range
++    // flush looks that far below the range for the blocks over it
++    static constexpr std::uint32_t MAX_BLOCK_SIZE = 0x1000;
++
+     struct block_link {
+         std::vector<common::armgen::fixup_branch> needs_;
+ 
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index 1bed0814c..5a4604ee6 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -207,6 +207,10 @@ namespace eka2l1::arm::r12l1 {
+         void emit_fuzzing_check();
+ #endif
+         void cycle_next(const std::uint32_t inst_size);
++
++        // Whether the block may take in another instruction (it stays within MAX_BLOCK_SIZE bytes of guest code)
++        bool may_continue() const;
++
+         void sync_state();
+         void finalize();
+ 
+diff --git a/src/emu/cpu/src/12l1r/block_cache.cpp b/src/emu/cpu/src/12l1r/block_cache.cpp
+index cb5509f82..22e9dca4b 100644
+--- a/src/emu/cpu/src/12l1r/block_cache.cpp
++++ b/src/emu/cpu/src/12l1r/block_cache.cpp
+@@ -84,31 +84,23 @@ namespace eka2l1::arm::r12l1 {
+         return nullptr;
+     }
+ 
++    // Every block over [range_start, range_end). Blocks overlap: one starts in the middle of another, and a block
++    // goes on past branches. Looking at the one block before the range, as before, missed a longer block that started
++    // further down. None covers more than MAX_BLOCK_SIZE bytes: the blocks over the range start no further below it.
+     void block_cache::flush_range(const vaddress range_start, const vaddress range_end) {
+-        // From JitBlockCache.cpp in PPSSPP!
+-        do {
+-            restart:
+-            auto next = blocks_.lower_bound(range_start);
+-            auto last = blocks_.upper_bound(range_end);
+-
+-            if (next != blocks_.begin()) {
+-                --next;
+-            }
+-
+-            for (; next != last; ++next) {
+-                const vaddress block_ite_start = next->first;
+-                const vaddress block_ite_end = next->second->current_address();
+-
+-                if ((block_ite_start < range_end) && (block_ite_end > range_start)) {
+-                    if (invalidate_callback_) {
+-                        invalidate_callback_(next->second.get());
+-                    }
++        const vaddress scan_from = (range_start > MAX_BLOCK_SIZE) ? (range_start - MAX_BLOCK_SIZE) : 0;
+ 
+-                    blocks_.erase(next);
+-                    goto restart;
++    restart:
++        for (auto next = blocks_.lower_bound(scan_from); (next != blocks_.end()) && (next->first < range_end); ++next) {
++            if (next->second->current_address() > range_start) {
++                if (invalidate_callback_) {
++                    invalidate_callback_(next->second.get());
+                 }
++
++                blocks_.erase(next);
++                goto restart;
+             }
+-        } while (false);
++        }
+     }
+ 
+     void block_cache::flush_all() {
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index da9146f46..b2ef0966d 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -1152,7 +1152,7 @@ namespace eka2l1::arm::r12l1 {
+             }
+ 
+             visitor->cycle_next(inst_size);
+-        } while (should_continue);
++        } while (should_continue && visitor->may_continue());
+ 
+         visitor->finalize();
+ 
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index 539a9ce01..9a06e89ac 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -2749,6 +2749,12 @@ namespace eka2l1::arm::r12l1 {
+ #endif
+     }
+ 
++    // A block stays within MAX_BLOCK_SIZE bytes of guest code (a range flush looks that far below a range for the
++    // blocks over it): at that size it ends as at any instruction that goes on, by a link to the next
++    bool visit_session::may_continue() const {
++        return crr_block_->size_ + 4 <= MAX_BLOCK_SIZE;
++    }
++
+     // Whether a way out to target must save the flags into CPSR_REG: not when the ARM code there sets N, Z, C and V
+     // before reading them (dashixiong_block::arm_flags_set_before_read) and nothing in this block may have changed Q or
+     // GE; CPSR_REG then keeps older N, Z, C and V, which nothing reads. EKA2L1_12L1R_EXIT_FLAGS=0: always.

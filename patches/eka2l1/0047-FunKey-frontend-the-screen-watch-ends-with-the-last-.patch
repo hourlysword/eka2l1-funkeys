@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Thu, 29 Oct 2026 21:51:07 -0400
+Subject: [PATCH] FunKey frontend: the screen watch ends with the last key that
+ waits on the screen
+
+The scripted keys' screen watch (a copy of every frame, compared with the
+last one that counted as a change) went on until every key was played, and
+a held key counts as played when it is released. With a key held to the
+end of a run, to turn the view in a 3D scene, every frame was copied and
+compared and the picture took the watch's two-pass path the whole time:
+about 4% of the console's time in such a measurement, which play doesn't
+spend. The watch now ends after the last key that waits on the screen (one
+with a retry time); presses and holds after it don't need it.
+---
+ src/emu/funkey/src/main.cpp | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/src/emu/funkey/src/main.cpp b/src/emu/funkey/src/main.cpp
+index 86122dbd8..2e1f49354 100644
+--- a/src/emu/funkey/src/main.cpp
++++ b/src/emu/funkey/src/main.cpp
+@@ -458,9 +458,12 @@ int main(int argc, char **argv) {
+     if (state.opts.keys.empty() && env_keys && *env_keys && !parse_keys(env_keys, "EKA2L1_KEYS", state.opts.keys)) {
+         return 2;
+     }
+-    for (const auto &sk : state.opts.keys) {
+-        if (sk.retry > 0) {
++    // Keys past the last one that waits on the screen are plain presses or holds, which don't need the watch.
++    std::size_t watched_keys_end = 0;
++    for (std::size_t i = 0; i < state.opts.keys.size(); i++) {
++        if (state.opts.keys[i].retry > 0) {
+             state.watch_screen = true;
++            watched_keys_end = i + 1;
+         }
+     }
+ 
+@@ -709,9 +712,10 @@ int main(int argc, char **argv) {
+             }
+         }
+ 
+-        // The screen watch only serves the scripted keys: once they are played, frames are no longer copied and
+-        // compared (it cost about 3% of a 3D scene, which measurements after the keys should not include)
+-        if (state.watch_screen && (next_key >= state.opts.keys.size())) {
++        // The screen watch only serves the scripted keys that wait on the screen: once they are played, frames are no
++        // longer copied and compared (it cost about 3% of a 3D scene, which measurements should not include, such as
++        // those made while a key held to the end turns the view)
++        if (state.watch_screen && (next_key >= watched_keys_end)) {
+             state.watch_screen = false;
+         }
+ 

@@ -1,0 +1,2052 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Mon, 26 Oct 2026 21:43:31 -0400
+Subject: [PATCH] FunKey: the frontend (src/emu/funkey)
+
+eka2l1_funkey boots the installed device with the software graphics
+driver, launches one application (an N-Gage game card is installed onto
+drive E first when given) and shows the screen on the Linux framebuffer
+device, converting to its 16- or 32-bit format and panning when the
+device allows (the FunKey's display driver then sends each frame to the
+panel once). Without a framebuffer (a PC, QEMU) frames are kept in
+memory and --screenshot writes the last one as a PNG; --frames and
+--seconds end a run. Keys come from the Linux input devices that report
+keys (the FunKey's buttons arrive as a virtual keyboard) and reach the
+window server as raw key events through the configuration's key table;
+the FunKey's default table is written when the configuration has none.
+--install-rom installs a device from a ROM dump (with --rpkg when the
+ROM needs one); --list-devices and --list-apps print what is installed.
+A speed and memory line goes to the log every few seconds.
+
+Modelled on the Android native frontend: the same two-stage start, the
+same screen redraw callback and present, the same raw key path. The
+FunKey-OS plumbing (power-off takeover, watchdog, clock, overlay) is for
+a later change; SIGUSR1 (the power-off) exits cleanly for now.
+---
+ src/emu/funkey/CMakeLists.txt           |  72 +++
+ src/emu/funkey/include/funkey/display.h | 119 +++++
+ src/emu/funkey/include/funkey/input.h   | 105 +++++
+ src/emu/funkey/include/funkey/state.h   | 174 ++++++++
+ src/emu/funkey/src/display.cpp          | 206 +++++++++
+ src/emu/funkey/src/host_ui.cpp          |  73 ++++
+ src/emu/funkey/src/input.cpp            | 234 ++++++++++
+ src/emu/funkey/src/main.cpp             | 412 +++++++++++++++++
+ src/emu/funkey/src/state.cpp            | 558 ++++++++++++++++++++++++
+ 9 files changed, 1953 insertions(+)
+ create mode 100755 src/emu/funkey/CMakeLists.txt
+ create mode 100755 src/emu/funkey/include/funkey/display.h
+ create mode 100755 src/emu/funkey/include/funkey/input.h
+ create mode 100755 src/emu/funkey/include/funkey/state.h
+ create mode 100755 src/emu/funkey/src/display.cpp
+ create mode 100755 src/emu/funkey/src/host_ui.cpp
+ create mode 100755 src/emu/funkey/src/input.cpp
+ create mode 100755 src/emu/funkey/src/main.cpp
+ create mode 100755 src/emu/funkey/src/state.cpp
+
+diff --git a/src/emu/funkey/CMakeLists.txt b/src/emu/funkey/CMakeLists.txt
+new file mode 100755
+index 000000000..39170597a
+--- /dev/null
++++ b/src/emu/funkey/CMakeLists.txt
+@@ -0,0 +1,72 @@
++# SPDX-License-Identifier: GPL-3.0-or-later
++# The FunKey S frontend: a small program that boots the emulator with the software graphics driver, presents the
++# screen to a framebuffer device (or PNG files on a PC), reads the console's keys and runs one game. Built with
++# -DEKA2L1_FUNKEY=ON; it also builds on a Linux PC for development (scripts/build.sh host in eka2l1-funkeys).
++
++add_executable(eka2l1_funkey
++        include/funkey/display.h
++        include/funkey/input.h
++        include/funkey/state.h
++        src/display.cpp
++        src/host_ui.cpp
++        src/input.cpp
++        src/state.cpp
++        src/main.cpp)
++
++target_include_directories(eka2l1_funkey PRIVATE include)
++
++target_link_libraries(eka2l1_funkey PRIVATE
++        common
++        config
++        cpu
++        drivers
++        epoc
++        epockern
++        epocpkg
++        epocservs
++        glm
++        stb
++        yaml-cpp)
++
++if (UNIX)
++    target_link_libraries(eka2l1_funkey PRIVATE pthread)
++endif()
++
++# The built-in native patches register themselves from static initializers: the whole archive, as the Android
++# frontend links it.
++if (ENABLE_SCRIPTING)
++    target_link_libraries(eka2l1_funkey PRIVATE -Wl,--whole-archive $<TARGET_FILE:scripting> -Wl,--no-whole-archive)
++endif ()
++
++# The Symbian DLL patches are staged into bin/patch by src/patch; the emulator loads them from next to its executable.
++add_dependencies(eka2l1_funkey
++        audiooutputrouting
++        avkonfep
++        ecam
++        scdv
++        mediaclientaudio
++        mediaclientaudiostream
++        mediaclientvideo
++        vibractrl
++        backlightctrl
++        postingsurfacefactory
++        goommonitor
++        ssl
++        commdb)
++
++set_target_properties(eka2l1_funkey PROPERTIES
++        OUTPUT_NAME eka2l1_funkey
++        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
++
++# What the emulator expects next to its executable (the Qt and Android builds stage the same set).
++add_custom_command(
++        TARGET eka2l1_funkey
++        POST_BUILD
++        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/bin/scripts"
++        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/bin/resources"
++        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/bin/compat"
++        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PROJECT_SOURCE_DIR}/miscs/panic/panic.json" "${CMAKE_BINARY_DIR}/bin"
++        COMMAND ${CMAKE_COMMAND} -E copy_directory "${PROJECT_SOURCE_DIR}/src/scripts/" "${CMAKE_BINARY_DIR}/bin/scripts/"
++        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PROJECT_SOURCE_DIR}/src/emu/drivers/resources/defaultbank.hsb" "${CMAKE_BINARY_DIR}/bin/resources/"
++        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PROJECT_SOURCE_DIR}/src/emu/drivers/resources/defaultbank.sf2" "${CMAKE_BINARY_DIR}/bin/resources/"
++        COMMAND ${CMAKE_COMMAND} -E copy_directory "${PROJECT_SOURCE_DIR}/miscs/compat/" "${CMAKE_BINARY_DIR}/bin/compat/")
+diff --git a/src/emu/funkey/include/funkey/display.h b/src/emu/funkey/include/funkey/display.h
+new file mode 100755
+index 000000000..f9ce1c6a9
+--- /dev/null
++++ b/src/emu/funkey/include/funkey/display.h
+@@ -0,0 +1,119 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace eka2l1::funkey {
++    /**
++     * Where the software driver's frames go.
++     */
++    class display_output {
++    public:
++        virtual ~display_output() = default;
++
++        /**
++         * Show a frame. Called on the graphics thread with swapchain-size RGBA pixels (R first in memory), valid
++         * for the call only.
++         */
++        virtual void present(const std::uint32_t *rgba, const int width, const int height) = 0;
++
++        virtual int width() const = 0;
++        virtual int height() const = 0;
++    };
++
++    /**
++     * The Linux framebuffer device: the FunKey's 240x240 RGB565 panel (/dev/fb0), or any 16- or 32-bit one.
++     * Frames are converted into the mapped memory and, when the device supports it, handed over with a pan, which
++     * makes the FunKey's display driver send them to the panel once each (as my other FunKey S projects found).
++     */
++    class fbdev_output : public display_output {
++        int fd_;
++        std::uint8_t *mapped_;
++        std::size_t mapped_size_;
++        int width_;
++        int height_;
++        int bpp_;
++        int stride_;
++        int pages_;
++        int current_page_;
++        bool pan_;
++
++    public:
++        explicit fbdev_output();
++        ~fbdev_output() override;
++
++        bool open(const std::string &device);
++        void close();
++
++        void present(const std::uint32_t *rgba, const int width, const int height) override;
++
++        int width() const override {
++            return width_;
++        }
++
++        int height() const override {
++            return height_;
++        }
++
++        bool is_open() const {
++            return fd_ >= 0;
++        }
++    };
++
++    /**
++     * Frames kept in memory and written as a PNG on request (the host build, tests under QEMU).
++     */
++    class capture_output : public display_output {
++        std::mutex lock_;
++        std::vector<std::uint32_t> last_frame_;
++        int width_;
++        int height_;
++        std::atomic<std::uint64_t> frames_;
++
++    public:
++        explicit capture_output(const int width, const int height);
++
++        void present(const std::uint32_t *rgba, const int width, const int height) override;
++
++        int width() const override {
++            return width_;
++        }
++
++        int height() const override {
++            return height_;
++        }
++
++        std::uint64_t frames_presented() const {
++            return frames_;
++        }
++
++        /**
++         * Write the last frame as a PNG. False when no frame was presented yet or the file could not be written.
++         */
++        bool save_png(const std::string &path);
++    };
++}
+diff --git a/src/emu/funkey/include/funkey/input.h b/src/emu/funkey/include/funkey/input.h
+new file mode 100755
+index 000000000..4e942fc72
+--- /dev/null
++++ b/src/emu/funkey/include/funkey/input.h
+@@ -0,0 +1,105 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <functional>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace eka2l1::config {
++    struct state;
++}
++
++namespace eka2l1::funkey {
++    /**
++     * The FunKey's buttons as its GPIO daemon sends them: keys of a virtual keyboard (Linux input event codes).
++     * Fn+A/Y and Fn+X/B are volume and brightness and never reach programs; Fn+Up is the daemon's screenshot.
++     */
++    enum funkey_key : int {
++        FUNKEY_KEY_UP = 22,       // u
++        FUNKEY_KEY_DOWN = 32,     // d
++        FUNKEY_KEY_LEFT = 38,     // l
++        FUNKEY_KEY_RIGHT = 19,    // r
++        FUNKEY_KEY_A = 30,        // a
++        FUNKEY_KEY_B = 48,        // b
++        FUNKEY_KEY_X = 45,        // x
++        FUNKEY_KEY_Y = 21,        // y
++        FUNKEY_KEY_L = 50,        // m
++        FUNKEY_KEY_R = 49,        // n
++        FUNKEY_KEY_START = 31,    // s
++        FUNKEY_KEY_FN = 37,       // k (Fn alone)
++        FUNKEY_KEY_MENU = 16,     // q
++        FUNKEY_KEY_FN_LEFT = 36,  // j
++        FUNKEY_KEY_FN_RIGHT = 23, // i
++        FUNKEY_KEY_FN_DOWN = 35,  // h
++        FUNKEY_KEY_FN_L = 47,     // v
++        FUNKEY_KEY_FN_R = 24      // o
++    };
++
++    /**
++     * Fill a configuration that has no key bindings with the FunKey's defaults, as Symbian scan codes: the D-pad;
++     * A as 5 (select, attack), X as 3, Y as 0, L and R as 7 and 9, B as the right soft key, Start as the left soft
++     * key, Fn as #, the Fn combos as 1, *, 2, 4 and 6. Menu is kept by the frontend.
++     *
++     * Returns true when the defaults were written.
++     */
++    bool install_default_keybinds(config::state &conf);
++
++    /**
++     * The Linux key code of a FunKey button by name (up, down, left, right, a, b, x, y, l, r, start, fn, menu,
++     * fn+left, fn+right, fn+down, fn+l, fn+r), or a number as given; 0 when the name is unknown.
++     */
++    int funkey_key_from_name(const std::string &name);
++
++    /**
++     * Reads the console's buttons from the Linux input devices that report keys, on a thread of its own, and hands
++     * each press and release to a callback (Linux key code, pressed). The Menu key goes to a second callback and
++     * not to the emulator.
++     */
++    class evdev_input {
++    public:
++        using key_callback = std::function<void(const int linux_key, const bool pressed)>;
++
++    private:
++        std::vector<int> fds_;
++        std::thread thread_;
++        std::atomic<bool> stop_;
++        key_callback on_key_;
++        key_callback on_menu_;
++
++        void loop();
++
++    public:
++        explicit evdev_input();
++        ~evdev_input();
++
++        /**
++         * Open every keyboard-like device under /dev/input (or the ones listed, comma-separated, when the list is
++         * not empty). Returns how many were opened.
++         */
++        int open(const std::string &device_list);
++        void start(key_callback on_key, key_callback on_menu);
++        void stop();
++    };
++}
+diff --git a/src/emu/funkey/include/funkey/state.h b/src/emu/funkey/include/funkey/state.h
+new file mode 100755
+index 000000000..709a47521
+--- /dev/null
++++ b/src/emu/funkey/include/funkey/state.h
+@@ -0,0 +1,174 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <common/sync.h>
++#include <config/app_settings.h>
++#include <config/config.h>
++#include <system/epoc.h>
++
++#include <funkey/display.h>
++
++namespace eka2l1 {
++    class applist_server;
++    class window_server;
++
++    namespace drivers {
++        class audio_driver;
++        class sensor_driver;
++        class soft_graphics_driver;
++        class graphics_command_builder;
++    }
++
++    namespace epoc {
++        struct screen;
++    }
++}
++
++namespace eka2l1::funkey {
++    /**
++     * How the Symbian screen is placed on the console's: as is, centred (an N-Gage's 176x208 fits a 240x240 screen
++     * with a border), scaled to fill the height keeping the aspect ratio (208 -> 240), or stretched to fill.
++     */
++    enum class picture_mode {
++        centered = 0,
++        fit = 1,
++        stretch = 2
++    };
++
++    /**
++     * A scripted key press: at `at` seconds from the start, the key goes down, and `hold` seconds later up.
++     */
++    struct scripted_key {
++        double at;
++        double hold;
++        int key;
++    };
++
++    struct options {
++        std::string data_dir;
++        std::string cpu_backend;
++        std::vector<scripted_key> keys;
++        std::vector<double> shots;
++        std::string game_path;
++        std::uint32_t app_uid = 0;
++        std::string rom_path;
++        std::string rpkg_path;
++        std::string fbdev;
++        std::string input_devices;
++        std::string screenshot_path;
++        std::uint64_t max_frames = 0;
++        int max_seconds = 0;
++        int stats_interval = 5;
++        picture_mode picture = picture_mode::centered;
++        bool list_apps = false;
++        bool list_devices = false;
++        bool no_audio = false;
++        bool verbose = false;
++        bool nearest = true;
++    };
++
++    /**
++     * The emulator's state: the system and its drivers, the threads and what the frontend adds (the FunKey's
++     * screen and keys). Modelled on the Android frontend's.
++     */
++    struct emulator {
++        options opts;
++        config::state conf;
++        std::unique_ptr<config::app_settings> app_settings;
++
++        std::unique_ptr<system> symsys;
++        std::unique_ptr<drivers::soft_graphics_driver> graphics_driver;
++        std::unique_ptr<drivers::audio_driver> audio_driver;
++        std::unique_ptr<drivers::sensor_driver> sensor_driver;
++
++        std::unique_ptr<display_output> display;
++        capture_output *capture; // the display when it is a capture (not owned)
++
++        window_server *winserv;
++        applist_server *alserv;
++        std::vector<std::size_t> screen_change_handles;
++        std::size_t system_reset_cbh;
++
++        std::atomic<bool> should_emu_quit;
++        std::atomic<bool> stage_two_inited;
++        std::atomic<std::uint64_t> frames_presented;
++        int present_status;
++
++        common::event graphics_init_done;
++        std::thread os_thread;
++        std::thread graphics_thread;
++
++        explicit emulator();
++        ~emulator();
++
++        /**
++         * Logging, configuration, the system and its devices. Nothing runs yet.
++         */
++        bool stage_one();
++
++        /**
++         * Drive Z, the audio, sensor and graphics drivers, the user parties, the draw callback. After this the
++         * OS thread can run.
++         */
++        bool stage_two();
++
++        void start_threads();
++        void stop_threads();
++
++        void on_system_reset(system *the_sys);
++        void sync_runtime_files();
++        void register_draw_callback();
++        void draw(drivers::graphics_command_builder &builder, epoc::screen *scr, const int window_width, const int window_height);
++
++        /**
++         * Launch an application by UID. False when no such application is registered.
++         */
++        bool launch_app(const std::uint32_t uid);
++
++        /**
++         * Install an N-Gage game card (a folder or an archive) onto drive E, and give its UID. Returns false on
++         * failure, with the error code in `error`.
++         */
++        bool install_game_card(const std::string &path, std::uint32_t &uid, int &error);
++
++        /**
++         * Install a device from a ROM dump (and an RPKG when the ROM needs one). Returns the installer's error code
++         * (0 is success).
++         */
++        int install_device(const std::string &rom_path, const std::string &rpkg_path);
++
++        void list_apps();
++        void list_devices();
++
++        /**
++         * A key from the console's keyboard device to the window server (through the configuration's key table).
++         */
++        void key_event(const int linux_key, const bool pressed);
++    };
++}
+diff --git a/src/emu/funkey/src/display.cpp b/src/emu/funkey/src/display.cpp
+new file mode 100755
+index 000000000..3b00fa5d0
+--- /dev/null
++++ b/src/emu/funkey/src/display.cpp
+@@ -0,0 +1,206 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <funkey/display.h>
++
++#include <common/log.h>
++
++#include <cstring>
++
++#include <fcntl.h>
++#include <linux/fb.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#define STB_IMAGE_WRITE_IMPLEMENTATION
++#include <stb/stb_image_write.h>
++
++namespace eka2l1::funkey {
++    // Framebuffer device ----------------------------------------------------------------------------------------------------
++
++    fbdev_output::fbdev_output()
++        : fd_(-1)
++        , mapped_(nullptr)
++        , mapped_size_(0)
++        , width_(0)
++        , height_(0)
++        , bpp_(0)
++        , stride_(0)
++        , pages_(1)
++        , current_page_(0)
++        , pan_(false) {
++    }
++
++    fbdev_output::~fbdev_output() {
++        close();
++    }
++
++    bool fbdev_output::open(const std::string &device) {
++        close();
++
++        fd_ = ::open(device.c_str(), O_RDWR | O_CLOEXEC);
++        if (fd_ < 0) {
++            LOG_ERROR(FRONTEND_UI, "Can't open framebuffer device {}: {}", device, strerror(errno));
++            return false;
++        }
++
++        fb_var_screeninfo var{};
++        fb_fix_screeninfo fix{};
++        if ((ioctl(fd_, FBIOGET_VSCREENINFO, &var) < 0) || (ioctl(fd_, FBIOGET_FSCREENINFO, &fix) < 0)) {
++            LOG_ERROR(FRONTEND_UI, "Can't read the framebuffer's geometry: {}", strerror(errno));
++            close();
++            return false;
++        }
++
++        width_ = static_cast<int>(var.xres);
++        height_ = static_cast<int>(var.yres);
++        bpp_ = static_cast<int>(var.bits_per_pixel);
++        stride_ = static_cast<int>(fix.line_length);
++
++        if ((bpp_ != 16) && (bpp_ != 32)) {
++            LOG_ERROR(FRONTEND_UI, "Framebuffer depth {} bits is not supported (16 or 32)", bpp_);
++            close();
++            return false;
++        }
++
++        // Two pages when the device has the memory for them: a frame is drawn into the page not on the screen,
++        // then panned in. The FunKey's fbtft driver takes the pan as "send this frame now".
++        pages_ = 1;
++        pan_ = false;
++        if (var.yres_virtual >= var.yres * 2) {
++            pages_ = 2;
++            pan_ = true;
++        }
++
++        mapped_size_ = static_cast<std::size_t>(stride_) * var.yres_virtual;
++        mapped_ = reinterpret_cast<std::uint8_t *>(mmap(nullptr, mapped_size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0));
++        if (mapped_ == MAP_FAILED) {
++            LOG_ERROR(FRONTEND_UI, "Can't map the framebuffer: {}", strerror(errno));
++            mapped_ = nullptr;
++            close();
++            return false;
++        }
++
++        LOG_INFO(FRONTEND_UI, "Framebuffer {}: {}x{} {} bpp, stride {}, {} page(s){}", device, width_, height_, bpp_, stride_, pages_,
++            pan_ ? ", panning" : "");
++        return true;
++    }
++
++    void fbdev_output::close() {
++        if (mapped_) {
++            munmap(mapped_, mapped_size_);
++            mapped_ = nullptr;
++        }
++
++        if (fd_ >= 0) {
++            ::close(fd_);
++            fd_ = -1;
++        }
++    }
++
++    void fbdev_output::present(const std::uint32_t *rgba, const int width, const int height) {
++        if (!mapped_ || !rgba) {
++            return;
++        }
++
++        const int page = pan_ ? (current_page_ ^ 1) : 0;
++        std::uint8_t *dest_base = mapped_ + static_cast<std::size_t>(page) * height_ * stride_;
++
++        // The frame is expected at the screen's size (the frontend sets the swapchain to it); anything else is
++        // placed at the top left and cropped or left black.
++        const int copy_w = (width < width_) ? width : width_;
++        const int copy_h = (height < height_) ? height : height_;
++
++        for (int y = 0; y < copy_h; y++) {
++            const std::uint32_t *src = rgba + static_cast<std::size_t>(y) * width;
++            std::uint8_t *dest = dest_base + static_cast<std::size_t>(y) * stride_;
++
++            if (bpp_ == 16) {
++                std::uint16_t *d16 = reinterpret_cast<std::uint16_t *>(dest);
++                for (int x = 0; x < copy_w; x++) {
++                    const std::uint32_t p = src[x];
++                    const std::uint32_t r = p & 0xFF, g = (p >> 8) & 0xFF, b = (p >> 16) & 0xFF;
++                    d16[x] = static_cast<std::uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
++                }
++            } else {
++                std::uint32_t *d32 = reinterpret_cast<std::uint32_t *>(dest);
++                for (int x = 0; x < copy_w; x++) {
++                    const std::uint32_t p = src[x];
++                    // XRGB8888 as most 32-bit framebuffers lay it out.
++                    d32[x] = ((p & 0xFF) << 16) | (p & 0xFF00) | ((p >> 16) & 0xFF);
++                }
++            }
++        }
++
++        if (pan_) {
++            fb_var_screeninfo var{};
++            if (ioctl(fd_, FBIOGET_VSCREENINFO, &var) == 0) {
++                var.yoffset = static_cast<std::uint32_t>(page * height_);
++                var.activate = FB_ACTIVATE_VBL;
++                if (ioctl(fd_, FBIOPAN_DISPLAY, &var) == 0) {
++                    current_page_ = page;
++                } else {
++                    // No panning after all: draw straight into the page on the screen from now on.
++                    pan_ = false;
++                    pages_ = 1;
++                }
++            }
++        }
++    }
++
++    // Capture ----------------------------------------------------------------------------------------------------------------
++
++    capture_output::capture_output(const int width, const int height)
++        : width_(width)
++        , height_(height)
++        , frames_(0) {
++    }
++
++    void capture_output::present(const std::uint32_t *rgba, const int width, const int height) {
++        if (!rgba || (width <= 0) || (height <= 0)) {
++            return;
++        }
++
++        {
++            std::lock_guard<std::mutex> guard(lock_);
++            width_ = width;
++            height_ = height;
++            last_frame_.assign(rgba, rgba + static_cast<std::size_t>(width) * height);
++        }
++
++        frames_++;
++    }
++
++    bool capture_output::save_png(const std::string &path) {
++        std::lock_guard<std::mutex> guard(lock_);
++        if (last_frame_.empty()) {
++            return false;
++        }
++
++        // Alpha forced opaque: the swapchain's alpha is whatever the last blend left.
++        std::vector<std::uint32_t> opaque(last_frame_);
++        for (auto &p : opaque) {
++            p |= 0xFF000000u;
++        }
++
++        return stbi_write_png(path.c_str(), width_, height_, 4, opaque.data(), width_ * 4) != 0;
++    }
++}
+diff --git a/src/emu/funkey/src/host_ui.cpp b/src/emu/funkey/src/host_ui.cpp
+new file mode 100755
+index 000000000..b20c26920
+--- /dev/null
++++ b/src/emu/funkey/src/host_ui.cpp
+@@ -0,0 +1,73 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++// What the emulator asks its host's user interface for: a text input view, a question with two buttons, the
++// host's web browser. The FunKey has none of these yet: questions are dismissed and text input is returned
++// unchanged, from a thread of their own as a real dialog would answer (the completions take the kernel lock,
++// which the asking thread may hold). An overlay dialog on the console's screen is for a later change.
++
++#include <common/applauncher.h>
++#include <common/cvt.h>
++#include <common/log.h>
++#include <drivers/ui/input_dialog.h>
++
++#include <chrono>
++#include <thread>
++
++namespace eka2l1::drivers::ui {
++    bool open_input_view(const std::u16string &initial_text, const int max_len, input_dialog_complete_callback complete_callback) {
++        LOG_INFO(FRONTEND_UI, "Text input asked for (max {} chars, initial \"{}\"): answered unchanged", max_len,
++            common::ucs2_to_utf8(initial_text));
++
++        std::thread([initial_text, complete_callback]() {
++            std::this_thread::sleep_for(std::chrono::milliseconds(50));
++            if (complete_callback) {
++                complete_callback(initial_text);
++            }
++        }).detach();
++
++        return true;
++    }
++
++    void close_input_view() {
++    }
++
++    dialog_cancel_callback show_yes_no_dialog(const std::u16string &text, const std::u16string &button1_text, const std::u16string &button2_text,
++        yes_no_dialog_complete_callback complete_callback) {
++        LOG_INFO(FRONTEND_UI, "Question asked (\"{}\" / \"{}\"): dismissed. Text: {}", common::ucs2_to_utf8(button1_text),
++            common::ucs2_to_utf8(button2_text), common::ucs2_to_utf8(text));
++
++        std::thread([complete_callback]() {
++            std::this_thread::sleep_for(std::chrono::milliseconds(50));
++            if (complete_callback) {
++                complete_callback(-1);
++            }
++        }).detach();
++
++        return {};
++    }
++}
++
++namespace eka2l1::common {
++    bool launch_browser(const std::string &url) {
++        LOG_INFO(FRONTEND_UI, "An app asked to open {} in a browser: there is none on the console", url);
++        return false;
++    }
++}
+diff --git a/src/emu/funkey/src/input.cpp b/src/emu/funkey/src/input.cpp
+new file mode 100755
+index 000000000..3c3854a58
+--- /dev/null
++++ b/src/emu/funkey/src/input.cpp
+@@ -0,0 +1,234 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <funkey/input.h>
++
++#include <common/log.h>
++#include <config/config.h>
++#include <services/window/keys.h>
++
++#include <cctype>
++#include <cstdlib>
++#include <cstring>
++#include <sstream>
++
++#include <dirent.h>
++#include <fcntl.h>
++#include <linux/input.h>
++#include <poll.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++namespace eka2l1::funkey {
++    bool install_default_keybinds(config::state &conf) {
++        if (!conf.keybinds.keybinds.empty()) {
++            return false;
++        }
++
++        // Symbian's scan codes for the keypad digits, * and # are the characters themselves for the digits
++        // (TStdScanCode '0'..'9'), and EStdKeyNkpAsterisk / EStdKeyHash for the two symbols.
++        static const struct {
++            int key;
++            std::uint32_t target;
++        } defaults[] = {
++            { FUNKEY_KEY_UP, epoc::std_key_up_arrow },
++            { FUNKEY_KEY_DOWN, epoc::std_key_down_arrow },
++            { FUNKEY_KEY_LEFT, epoc::std_key_left_arrow },
++            { FUNKEY_KEY_RIGHT, epoc::std_key_right_arrow },
++            // An N-Gage game's main keys are 5 (select, attack), 3 and 7 (the keys beside it), 0 and the two soft
++            // keys; Game A's tutorial names 5, 3, 7 and 0. The D-pad's centre (device 3) is what S60 menus
++            // select with, but a game reading the keypad does not see it, so the face buttons send digits.
++            { FUNKEY_KEY_A, '5' },                          // select, attack
++            { FUNKEY_KEY_B, epoc::std_key_device_1 },       // right soft key: back
++            { FUNKEY_KEY_X, '3' },                          // interact
++            { FUNKEY_KEY_Y, '0' },                          // cycle items
++            { FUNKEY_KEY_L, '7' },                          // combat actions
++            { FUNKEY_KEY_R, '9' },
++            { FUNKEY_KEY_START, epoc::std_key_device_0 },   // left soft key: options, menus
++            { FUNKEY_KEY_FN, epoc::std_key_hash },
++            { FUNKEY_KEY_FN_LEFT, '1' },
++            { FUNKEY_KEY_FN_RIGHT, epoc::std_key_nkp_asterisk },
++            { FUNKEY_KEY_FN_DOWN, '2' },
++            { FUNKEY_KEY_FN_L, '4' },
++            { FUNKEY_KEY_FN_R, '6' },
++        };
++
++        for (const auto &d : defaults) {
++            config::keybind kb;
++            kb.source.type = "key";
++            kb.source.data.keycode = static_cast<std::uint32_t>(d.key);
++            kb.target = d.target;
++            conf.keybinds.keybinds.push_back(kb);
++        }
++
++        return true;
++    }
++
++    int funkey_key_from_name(const std::string &name) {
++        static const struct {
++            const char *name;
++            int key;
++        } names[] = {
++            { "up", FUNKEY_KEY_UP }, { "down", FUNKEY_KEY_DOWN }, { "left", FUNKEY_KEY_LEFT }, { "right", FUNKEY_KEY_RIGHT },
++            { "a", FUNKEY_KEY_A }, { "b", FUNKEY_KEY_B }, { "x", FUNKEY_KEY_X }, { "y", FUNKEY_KEY_Y },
++            { "l", FUNKEY_KEY_L }, { "r", FUNKEY_KEY_R }, { "start", FUNKEY_KEY_START }, { "fn", FUNKEY_KEY_FN },
++            { "menu", FUNKEY_KEY_MENU }, { "fn+left", FUNKEY_KEY_FN_LEFT }, { "fn+right", FUNKEY_KEY_FN_RIGHT },
++            { "fn+down", FUNKEY_KEY_FN_DOWN }, { "fn+l", FUNKEY_KEY_FN_L }, { "fn+r", FUNKEY_KEY_FN_R },
++        };
++
++        for (const auto &n : names) {
++            if (name == n.name) {
++                return n.key;
++            }
++        }
++
++        if (!name.empty() && std::isdigit(static_cast<unsigned char>(name[0]))) {
++            return std::atoi(name.c_str());
++        }
++
++        return 0;
++    }
++
++    evdev_input::evdev_input()
++        : stop_(false) {
++    }
++
++    evdev_input::~evdev_input() {
++        stop();
++    }
++
++    static bool device_reports_keys(const int fd) {
++        unsigned long ev_bits[(EV_MAX + 1 + (8 * sizeof(unsigned long)) - 1) / (8 * sizeof(unsigned long))] = {};
++        if (ioctl(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits) < 0) {
++            return false;
++        }
++
++        return (ev_bits[EV_KEY / (8 * sizeof(unsigned long))] >> (EV_KEY % (8 * sizeof(unsigned long)))) & 1;
++    }
++
++    int evdev_input::open(const std::string &device_list) {
++        std::vector<std::string> candidates;
++
++        if (!device_list.empty()) {
++            std::stringstream ss(device_list);
++            std::string item;
++            while (std::getline(ss, item, ',')) {
++                if (!item.empty()) {
++                    candidates.push_back(item);
++                }
++            }
++        } else {
++            DIR *dir = opendir("/dev/input");
++            if (dir) {
++                while (dirent *entry = readdir(dir)) {
++                    if (std::strncmp(entry->d_name, "event", 5) == 0) {
++                        candidates.push_back(std::string("/dev/input/") + entry->d_name);
++                    }
++                }
++
++                closedir(dir);
++            }
++        }
++
++        for (const auto &path : candidates) {
++            const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++            if (fd < 0) {
++                continue;
++            }
++
++            if (!device_reports_keys(fd)) {
++                ::close(fd);
++                continue;
++            }
++
++            char name[64] = "?";
++            ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
++            LOG_INFO(FRONTEND_UI, "Keys from {} ({})", path, name);
++            fds_.push_back(fd);
++        }
++
++        return static_cast<int>(fds_.size());
++    }
++
++    void evdev_input::start(key_callback on_key, key_callback on_menu) {
++        on_key_ = std::move(on_key);
++        on_menu_ = std::move(on_menu);
++        stop_ = false;
++        thread_ = std::thread([this]() { loop(); });
++    }
++
++    void evdev_input::stop() {
++        stop_ = true;
++        if (thread_.joinable()) {
++            thread_.join();
++        }
++
++        for (const int fd : fds_) {
++            ::close(fd);
++        }
++
++        fds_.clear();
++    }
++
++    void evdev_input::loop() {
++        std::vector<pollfd> polls;
++        for (const int fd : fds_) {
++            polls.push_back(pollfd{ fd, POLLIN, 0 });
++        }
++
++        while (!stop_) {
++            const int ready = poll(polls.data(), static_cast<nfds_t>(polls.size()), 100);
++            if (ready <= 0) {
++                continue;
++            }
++
++            for (auto &p : polls) {
++                if (!(p.revents & POLLIN)) {
++                    continue;
++                }
++
++                // struct input_event is the kernel's 16-byte layout here (cmake/funkey-include in eka2l1-funkeys
++                // replaces the SDK's header, whose 64-bit time_t makes it 24).
++                input_event events[16];
++                const ssize_t got = read(p.fd, events, sizeof(events));
++                if (got <= 0) {
++                    continue;
++                }
++
++                const std::size_t count = static_cast<std::size_t>(got) / sizeof(input_event);
++                for (std::size_t i = 0; i < count; i++) {
++                    if (events[i].type != EV_KEY || events[i].value == 2) {
++                        // Not a key, or a repeat.
++                        continue;
++                    }
++
++                    const bool pressed = events[i].value != 0;
++                    if (events[i].code == FUNKEY_KEY_MENU) {
++                        if (on_menu_) {
++                            on_menu_(events[i].code, pressed);
++                        }
++                    } else if (on_key_) {
++                        on_key_(events[i].code, pressed);
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/src/emu/funkey/src/main.cpp b/src/emu/funkey/src/main.cpp
+new file mode 100755
+index 000000000..d5c388bfc
+--- /dev/null
++++ b/src/emu/funkey/src/main.cpp
+@@ -0,0 +1,412 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++// EKA2L1 for the FunKey S: the frontend's entry point.
++//
++//   eka2l1_funkey --data DIR [--game CARD | --app UID] [options]
++//   eka2l1_funkey --data DIR --install-rom ROM [--rpkg RPKG]
++//   eka2l1_funkey --data DIR --list-devices | --list-apps
++//
++// It boots the installed device, launches one application (an N-Gage game card is installed onto drive E first if
++// it is not there yet) and shows the screen on the framebuffer device, reading the console's buttons. On a PC
++// (no framebuffer), frames are kept in memory and --screenshot FILE writes the last one when it exits; --frames N
++// and --seconds N end the run.
++
++#include <funkey/display.h>
++#include <funkey/input.h>
++#include <funkey/state.h>
++
++#include <common/fileutils.h>
++#include <common/log.h>
++#include <common/platform.h>
++
++#include <drivers/graphics/backend/soft/graphics_soft.h>
++
++#include <chrono>
++#include <csignal>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <unistd.h>
++
++// The logging macros name the log classes unqualified.
++using namespace eka2l1;
++
++namespace {
++    std::atomic<bool> signal_quit{ false };
++
++    void on_signal(int) {
++        signal_quit = true;
++    }
++
++    void usage() {
++        std::fprintf(stderr,
++            "usage: eka2l1_funkey [options]\n"
++            "  --data DIR          the emulator's data directory (config.yml, data/, patch/...); default: the current directory\n"
++            "  --game PATH         an N-Gage game card (folder, .zip or .7z): installed onto E: if needed, then launched\n"
++            "  --app UID           launch the application with this UID (decimal or 0x hex)\n"
++            "  --install-rom ROM   install a device from a ROM dump (with --rpkg RPKG when the ROM needs one), then exit\n"
++            "  --list-devices      list the installed devices, then exit\n"
++            "  --list-apps         list the registered applications, then exit\n"
++            "  --fbdev DEV         framebuffer device (default /dev/fb0 when it exists; 'none' for a capture only)\n"
++            "  --input DEVS        comma-separated input devices for the keys (default: every keyboard under /dev/input)\n"
++            "  --picture MODE      centered (default), fit or stretch\n"
++            "  --linear            bilinear scaling instead of nearest\n"
++            "  --screenshot FILE   write the last frame as a PNG at exit\n"
++            "  --shots T1,T2,...   also write the frame at these seconds, as FILE-<T>.png\n"
++            "  --keys LIST         scripted presses, comma-separated <seconds>:<button>[:<hold seconds>] (buttons: up down left\n"
++            "                      right a b x y l r start fn menu fn+left fn+right fn+down fn+l fn+r, or a Linux key code)\n"
++            "  --frames N          exit after N frames were presented\n"
++            "  --seconds N         exit after N seconds\n"
++            "  --stats N           a speed/memory line every N seconds (default 5, 0 for none)\n"
++            "  --cpu BACKEND       the CPU backend: 12l1r (the recompiler, a 32-bit ARM host's default), dyncom (the\n"
++            "                      interpreter), dynarmic (a PC build that has it)\n"
++            "  --no-audio          no audio driver\n"
++            "  --verbose           log everything\n");
++    }
++
++    bool parse_args(int argc, char **argv, eka2l1::funkey::options &opts) {
++        for (int i = 1; i < argc; i++) {
++            const std::string arg = argv[i];
++            auto value = [&](std::string &out) -> bool {
++                if (i + 1 >= argc) {
++                    std::fprintf(stderr, "%s needs a value\n", arg.c_str());
++                    return false;
++                }
++
++                out = argv[++i];
++                return true;
++            };
++
++            std::string v;
++            if (arg == "--data") {
++                if (!value(opts.data_dir)) return false;
++            } else if (arg == "--game") {
++                if (!value(opts.game_path)) return false;
++            } else if (arg == "--app") {
++                if (!value(v)) return false;
++                opts.app_uid = static_cast<std::uint32_t>(std::strtoul(v.c_str(), nullptr, 0));
++            } else if (arg == "--install-rom") {
++                if (!value(opts.rom_path)) return false;
++            } else if (arg == "--rpkg") {
++                if (!value(opts.rpkg_path)) return false;
++            } else if (arg == "--list-devices") {
++                opts.list_devices = true;
++            } else if (arg == "--list-apps") {
++                opts.list_apps = true;
++            } else if (arg == "--fbdev") {
++                if (!value(opts.fbdev)) return false;
++            } else if (arg == "--input") {
++                if (!value(opts.input_devices)) return false;
++            } else if (arg == "--picture") {
++                if (!value(v)) return false;
++                if (v == "centered") {
++                    opts.picture = eka2l1::funkey::picture_mode::centered;
++                } else if (v == "fit") {
++                    opts.picture = eka2l1::funkey::picture_mode::fit;
++                } else if (v == "stretch") {
++                    opts.picture = eka2l1::funkey::picture_mode::stretch;
++                } else {
++                    std::fprintf(stderr, "unknown picture mode %s\n", v.c_str());
++                    return false;
++                }
++            } else if (arg == "--linear") {
++                opts.nearest = false;
++            } else if (arg == "--screenshot") {
++                if (!value(opts.screenshot_path)) return false;
++            } else if (arg == "--shots") {
++                if (!value(v)) return false;
++                std::stringstream ss(v);
++                std::string item;
++                while (std::getline(ss, item, ',')) {
++                    if (!item.empty()) {
++                        opts.shots.push_back(std::atof(item.c_str()));
++                    }
++                }
++            } else if (arg == "--keys") {
++                if (!value(v)) return false;
++                std::stringstream ss(v);
++                std::string item;
++                while (std::getline(ss, item, ',')) {
++                    if (item.empty()) {
++                        continue;
++                    }
++
++                    eka2l1::funkey::scripted_key sk;
++                    sk.hold = 0.15;
++                    const std::size_t first = item.find(':');
++                    if (first == std::string::npos) {
++                        std::fprintf(stderr, "--keys: '%s' is not <seconds>:<button>\n", item.c_str());
++                        return false;
++                    }
++
++                    sk.at = std::atof(item.substr(0, first).c_str());
++                    std::string button = item.substr(first + 1);
++                    const std::size_t second = button.find(':');
++                    if (second != std::string::npos) {
++                        sk.hold = std::atof(button.substr(second + 1).c_str());
++                        button = button.substr(0, second);
++                    }
++
++                    sk.key = eka2l1::funkey::funkey_key_from_name(button);
++                    if (sk.key == 0) {
++                        std::fprintf(stderr, "--keys: unknown button '%s'\n", button.c_str());
++                        return false;
++                    }
++
++                    opts.keys.push_back(sk);
++                }
++            } else if (arg == "--frames") {
++                if (!value(v)) return false;
++                opts.max_frames = std::strtoull(v.c_str(), nullptr, 0);
++            } else if (arg == "--seconds") {
++                if (!value(v)) return false;
++                opts.max_seconds = std::atoi(v.c_str());
++            } else if (arg == "--stats") {
++                if (!value(v)) return false;
++                opts.stats_interval = std::atoi(v.c_str());
++            } else if (arg == "--cpu") {
++                if (!value(opts.cpu_backend)) return false;
++            } else if (arg == "--no-audio") {
++                opts.no_audio = true;
++            } else if (arg == "--verbose") {
++                opts.verbose = true;
++            } else if (arg == "--help" || arg == "-h") {
++                usage();
++                std::exit(0);
++            } else {
++                std::fprintf(stderr, "unknown option %s\n", arg.c_str());
++                usage();
++                return false;
++            }
++        }
++
++        return true;
++    }
++
++    // Resident set and swap of this process, in KB, from /proc/self/status.
++    void read_memory(long &resident_kb, long &swap_kb) {
++        resident_kb = 0;
++        swap_kb = 0;
++
++        std::ifstream status("/proc/self/status");
++        std::string line;
++        while (std::getline(status, line)) {
++            if (line.rfind("VmRSS:", 0) == 0) {
++                resident_kb = std::atol(line.c_str() + 6);
++            } else if (line.rfind("VmSwap:", 0) == 0) {
++                swap_kb = std::atol(line.c_str() + 7);
++            }
++        }
++    }
++}
++
++int main(int argc, char **argv) {
++    eka2l1::funkey::emulator state;
++    if (!parse_args(argc, argv, state.opts)) {
++        return 2;
++    }
++
++    if (!state.stage_one()) {
++        return 1;
++    }
++
++    // One-shot commands.
++    if (!state.opts.rom_path.empty()) {
++        return (state.install_device(state.opts.rom_path, state.opts.rpkg_path) == 0) ? 0 : 1;
++    }
++
++    if (state.opts.list_devices) {
++        state.list_devices();
++        return 0;
++    }
++
++    if (state.opts.list_apps) {
++        state.list_apps();
++        return 0;
++    }
++
++    // The display: the framebuffer device when there is one, else a capture (PC, QEMU).
++    std::string fbdev = state.opts.fbdev;
++    if (fbdev.empty() && eka2l1::common::exists("/dev/fb0")) {
++        fbdev = "/dev/fb0";
++    }
++
++    eka2l1::funkey::capture_output *capture = nullptr;
++    if (!fbdev.empty() && (fbdev != "none")) {
++        auto fb = std::make_unique<eka2l1::funkey::fbdev_output>();
++        if (fb->open(fbdev)) {
++            state.display = std::move(fb);
++        } else {
++            LOG_WARN(FRONTEND_CMDLINE, "Frames are captured in memory instead");
++        }
++    }
++
++    if (!state.display) {
++        auto cap = std::make_unique<eka2l1::funkey::capture_output>(240, 240);
++        capture = cap.get();
++        state.display = std::move(cap);
++    }
++
++    state.capture = capture;
++
++    if (!state.stage_two()) {
++        return 1;
++    }
++
++    std::signal(SIGINT, on_signal);
++    std::signal(SIGTERM, on_signal);
++    // FunKey-OS's power-off sends SIGUSR1 to the recorded PID: for now, a clean exit (M3 of the plan takes it over
++    // properly, with the game's files synced and a watchdog).
++    std::signal(SIGUSR1, on_signal);
++
++    state.start_threads();
++
++    // The keys. On a PC without input devices (or permission) the emulator runs without keys.
++    eka2l1::funkey::evdev_input input;
++    if (input.open(state.opts.input_devices) > 0) {
++        input.start(
++            [&state](const int key, const bool pressed) { state.key_event(key, pressed); },
++            [](const int, const bool pressed) {
++                if (pressed) {
++                    LOG_INFO(FRONTEND_CMDLINE, "Menu pressed: exiting (the menu comes later)");
++                    signal_quit = true;
++                }
++            });
++    } else {
++        LOG_INFO(FRONTEND_CMDLINE, "No input device: running without keys");
++    }
++
++    // What to run.
++    if (!state.opts.game_path.empty()) {
++        std::uint32_t uid = 0;
++        int error = 0;
++        if (!state.install_game_card(state.opts.game_path, uid, error)) {
++            state.stop_threads();
++            return 1;
++        }
++
++        if (!state.launch_app(uid)) {
++            state.stop_threads();
++            return 1;
++        }
++    } else if (state.opts.app_uid != 0) {
++        if (!state.launch_app(state.opts.app_uid)) {
++            state.stop_threads();
++            return 1;
++        }
++    } else {
++        LOG_INFO(FRONTEND_CMDLINE, "Nothing to launch (--game or --app): running the device's own startup");
++    }
++
++    // The main thread watches: frames, time, signals, scripted keys and screenshots, and prints statistics.
++    const auto started = std::chrono::steady_clock::now();
++    auto last_stats = started;
++    std::uint64_t last_frames = 0;
++
++    // Scripted keys, each pressed once and released after its hold time; shots, each taken once.
++    std::vector<int> key_pressed(state.opts.keys.size(), 0);
++    std::vector<bool> shot_taken(state.opts.shots.size(), false);
++    auto shot_name = [&](const double at) {
++        std::string base = state.opts.screenshot_path;
++        const std::size_t dot = base.rfind('.');
++        const std::string ext = (dot == std::string::npos) ? ".png" : base.substr(dot);
++        if (dot != std::string::npos) {
++            base = base.substr(0, dot);
++        }
++        char suffix[32];
++        std::snprintf(suffix, sizeof(suffix), "-%g", at);
++        return base + suffix + ext;
++    };
++
++    while (!state.should_emu_quit && !signal_quit) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(20));
++
++        const auto now = std::chrono::steady_clock::now();
++        const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - started).count();
++        const double seconds = std::chrono::duration<double>(now - started).count();
++
++        for (std::size_t i = 0; i < state.opts.keys.size(); i++) {
++            const eka2l1::funkey::scripted_key &sk = state.opts.keys[i];
++            if ((key_pressed[i] == 0) && (seconds >= sk.at)) {
++                state.key_event(sk.key, true);
++                key_pressed[i] = 1;
++            } else if ((key_pressed[i] == 1) && (seconds >= sk.at + sk.hold)) {
++                state.key_event(sk.key, false);
++                key_pressed[i] = 2;
++            }
++        }
++
++        if (capture && !state.opts.screenshot_path.empty()) {
++            for (std::size_t i = 0; i < state.opts.shots.size(); i++) {
++                if (!shot_taken[i] && (seconds >= state.opts.shots[i])) {
++                    shot_taken[i] = true;
++                    const std::string name = shot_name(state.opts.shots[i]);
++                    if (capture->save_png(name)) {
++                        LOG_INFO(FRONTEND_CMDLINE, "Screenshot at {} s written to {}", state.opts.shots[i], name);
++                    }
++                }
++            }
++        }
++
++        if ((state.opts.max_frames > 0) && (state.frames_presented >= state.opts.max_frames)) {
++            LOG_INFO(FRONTEND_CMDLINE, "{} frames presented: done", state.frames_presented.load());
++            break;
++        }
++
++        if ((state.opts.max_seconds > 0) && (elapsed >= state.opts.max_seconds)) {
++            LOG_INFO(FRONTEND_CMDLINE, "{} seconds: done", elapsed);
++            break;
++        }
++
++        if ((state.opts.stats_interval > 0)
++            && (std::chrono::duration_cast<std::chrono::seconds>(now - last_stats).count() >= state.opts.stats_interval)) {
++            const std::uint64_t frames = state.frames_presented;
++            const double seconds = std::chrono::duration<double>(now - last_stats).count();
++            long resident_kb = 0, swap_kb = 0;
++            read_memory(resident_kb, swap_kb);
++
++            LOG_INFO(FRONTEND_CMDLINE, "stats: {:.1f} frames/s presented, resident {} MB, swap {} MB", (frames - last_frames) / seconds,
++                resident_kb / 1024, swap_kb / 1024);
++
++            last_stats = now;
++            last_frames = frames;
++        }
++    }
++
++    input.stop();
++
++    if (capture && !state.opts.screenshot_path.empty()) {
++        if (capture->save_png(state.opts.screenshot_path)) {
++            LOG_INFO(FRONTEND_CMDLINE, "Screenshot written to {}", state.opts.screenshot_path);
++        } else {
++            LOG_WARN(FRONTEND_CMDLINE, "No frame to write to {}", state.opts.screenshot_path);
++        }
++    }
++
++    state.stop_threads();
++    return 0;
++}
+diff --git a/src/emu/funkey/src/state.cpp b/src/emu/funkey/src/state.cpp
+new file mode 100755
+index 000000000..8c6ea4d35
+--- /dev/null
++++ b/src/emu/funkey/src/state.cpp
+@@ -0,0 +1,558 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <funkey/input.h>
++#include <funkey/state.h>
++
++#include <common/algorithm.h>
++#include <common/cvt.h>
++#include <common/fileutils.h>
++#include <common/log.h>
++#include <common/path.h>
++#include <common/thread.h>
++#include <common/version.h>
++
++#include <cpu/arm_factory.h>
++#include <cpu/arm_utils.h>
++#include <drivers/audio/audio.h>
++#include <drivers/graphics/backend/soft/graphics_soft.h>
++#include <drivers/input/common.h>
++#include <drivers/itc.h>
++#include <drivers/sensor/sensor.h>
++
++#include <kernel/kernel.h>
++#include <package/manager.h>
++#include <services/applist/applist.h>
++#include <services/window/screen.h>
++#include <services/window/window.h>
++#include <system/devices.h>
++#include <system/installation/rpkg.h>
++#include <utils/apacmd.h>
++
++#include <iostream>
++
++#include <unistd.h>
++
++namespace eka2l1::funkey {
++    static constexpr const char *OS_THREAD_NAME = "Symbian OS thread";
++    static constexpr const char *GRAPHICS_THREAD_NAME = "Graphics thread";
++
++    emulator::emulator()
++        : capture(nullptr)
++        , winserv(nullptr)
++        , alserv(nullptr)
++        , system_reset_cbh(0)
++        , should_emu_quit(false)
++        , stage_two_inited(false)
++        , frames_presented(0)
++        , present_status(0) {
++    }
++
++    emulator::~emulator() {
++        stop_threads();
++    }
++
++    // Stage one: configuration, system, device ------------------------------------------------------------------------------
++
++    bool emulator::stage_one() {
++        // Everything of the emulator's is relative to the working directory: config.yml, data/ (devices, drives),
++        // patch/, resources/, compat/, scripts/, and its own EKA2L1.log, so the directory is entered first.
++        if (!opts.data_dir.empty()) {
++            common::create_directories(opts.data_dir);
++            if (!common::set_current_directory(opts.data_dir)) {
++                std::cerr << "Can't enter the data directory " << opts.data_dir << std::endl;
++                return false;
++            }
++        }
++
++        // The log goes to EKA2L1.log in the data directory and, with the console sink, to stdout: the OPK's launcher
++        // keeps that in FunKey/eka2l1/logs/launch.log, and QEMU runs show it.
++        log::setup_log(nullptr);
++        log::toggle_console();
++
++        sync_runtime_files();
++
++        conf.deserialize();
++        if (log::filterings) {
++            if (opts.verbose) {
++                log::filterings->parse_filter_string("*:trace");
++            } else {
++                log::filterings->parse_filter_string(conf.log_filter);
++            }
++        }
++
++        LOG_INFO(FRONTEND_CMDLINE, "EKA2L1 for the FunKey S ({}-{})", GIT_BRANCH, GIT_COMMIT_HASH);
++
++        // The FunKey's keys, when the configuration has none of its own.
++        if (install_default_keybinds(conf)) {
++            conf.serialize();
++        }
++
++        app_settings = std::make_unique<config::app_settings>(&conf);
++
++        system_create_components comp;
++        comp.audio_ = nullptr;
++        comp.graphics_ = nullptr;
++        comp.conf_ = &conf;
++        comp.settings_ = app_settings.get();
++
++        symsys = std::make_unique<eka2l1::system>(comp);
++
++        // The system picked the host's backend (12L1R on a 32-bit ARM host); --cpu overrides it before the core is
++        // made at startup.
++        if (!opts.cpu_backend.empty()) {
++            const arm_emulator_type requested = arm::string_to_arm_emulator_type(opts.cpu_backend);
++            const char *reason = nullptr;
++            const arm_emulator_type resolved = arm::resolve_emulator_type(requested, &reason);
++            if (reason) {
++                LOG_WARN(FRONTEND_CMDLINE, "CPU backend {} is not available here ({}), using what is", opts.cpu_backend, reason);
++            }
++
++            symsys->set_cpu_executor_type(resolved);
++        }
++
++        LOG_INFO(FRONTEND_CMDLINE, "CPU backend: {}", arm::arm_emulator_type_to_string(symsys->get_cpu_executor_type()));
++
++        device_manager *dvcmngr = symsys->get_device_manager();
++        if (dvcmngr->total() > 0) {
++            symsys->startup();
++
++            if (!symsys->set_device(static_cast<std::uint8_t>(conf.device))) {
++                LOG_WARN(FRONTEND_CMDLINE, "Device index {} is out of range, using the first device", conf.device);
++                conf.device = 0;
++                symsys->rescan_devices(drive_z);
++                symsys->set_device(0);
++            }
++
++            symsys->mount_device_drives();
++            on_system_reset(symsys.get());
++        }
++
++        system_reset_cbh = symsys->add_system_reset_callback([this](system *the_sys) {
++            on_system_reset(the_sys);
++        });
++
++        return true;
++    }
++
++    // The emulator loads the Symbian DLLs that replace the phone's (patch/), the MIDI banks (resources/), the
++    // compatibility tables (compat/), the native patch list (scripts/) and the panic names (panic.json) from its
++    // working directory, the data directory. They ship next to the executable (the OPK, the build's bin/): copied
++    // in at every start, so that a newer build's versions replace the old ones; compat/ only when missing, as the
++    // user may edit it. Not done when the executable already runs from the data directory.
++    void emulator::sync_runtime_files() {
++        char exe_path[4096];
++        const ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
++        if (len <= 0) {
++            return;
++        }
++
++        exe_path[len] = 0;
++        const std::string exe_dir = eka2l1::file_directory(std::string(exe_path));
++
++        std::string data_dir;
++        common::get_current_directory(data_dir);
++        if (eka2l1::absolute_path(exe_dir, data_dir) == eka2l1::absolute_path(data_dir, data_dir)) {
++            return;
++        }
++
++        for (const char *folder : { "patch", "resources", "scripts" }) {
++            const std::string source = eka2l1::add_path(exe_dir, folder);
++            if (common::exists(source)) {
++                common::copy_folder(source, folder, 0, nullptr);
++            }
++        }
++
++        const std::string compat_source = eka2l1::add_path(exe_dir, "compat");
++        if (common::exists(compat_source) && !common::exists("compat/panicBlackList.json")) {
++            common::copy_folder(compat_source, "compat", 0, nullptr);
++        }
++
++        const std::string panic_source = eka2l1::add_path(exe_dir, "panic.json");
++        if (common::exists(panic_source)) {
++            common::copy_file(panic_source, "panic.json", true);
++        }
++    }
++
++    void emulator::on_system_reset(system *the_sys) {
++        kernel_system *kern = the_sys->get_kernel_system();
++        if (!kern) {
++            return;
++        }
++
++        const epocver ver = the_sys->get_symbian_version_use();
++        winserv = reinterpret_cast<window_server *>(kern->get_by_name<service::server>(get_winserv_name_by_epocver(ver)));
++        alserv = reinterpret_cast<applist_server *>(kern->get_by_name<service::server>(get_app_list_server_name_by_epocver(ver)));
++
++        if (stage_two_inited) {
++            register_draw_callback();
++            the_sys->initialize_user_parties();
++        }
++    }
++
++    // Stage two: drivers and the draw callback ------------------------------------------------------------------------------
++
++    bool emulator::stage_two() {
++        if (stage_two_inited) {
++            return true;
++        }
++
++        device_manager *dvcmngr = symsys->get_device_manager();
++        device *dvc = dvcmngr->get_current();
++
++        if (!dvc) {
++            LOG_ERROR(FRONTEND_CMDLINE, "No device is installed: install an N-Gage ROM dump first (--install-rom)");
++            return false;
++        }
++
++        LOG_INFO(FRONTEND_CMDLINE, "Device: {} ({})", dvc->model, dvc->firmware_code);
++
++        symsys->mount(drive_z, drive_media::rom, eka2l1::add_path(conf.storage, "/drives/z/"), io_attrib_internal | io_attrib_write_protected);
++
++        if (!opts.no_audio) {
++            drivers::player_type player_be = (conf.midi_backend == config::MIDI_BACKEND_MINIBAE) ? drivers::player_type_minibae
++                                                                                                 : drivers::player_type_tsf;
++            audio_driver = drivers::make_audio_driver(drivers::audio_driver_backend::cubeb, conf.audio_master_volume, player_be);
++            if (audio_driver) {
++                audio_driver->set_bank_path(drivers::MIDI_BANK_TYPE_HSB, conf.hsb_bank_path);
++                audio_driver->set_bank_path(drivers::MIDI_BANK_TYPE_SF2, conf.sf2_bank_path);
++            } else {
++                LOG_WARN(FRONTEND_CMDLINE, "No audio driver: the emulator runs silent");
++            }
++        }
++
++        symsys->set_audio_driver(audio_driver.get());
++
++        sensor_driver = drivers::sensor_driver::instantiate();
++        symsys->set_sensor_driver(sensor_driver.get());
++
++        // The graphics driver runs its command lists on a thread of its own, the frames going to the display.
++        graphics_driver = std::make_unique<drivers::soft_graphics_driver>();
++        graphics_driver->set_present_callback([this](const std::uint32_t *rgba, const int width, const int height) {
++            if (display) {
++                display->present(rgba, width, height);
++            }
++
++            frames_presented++;
++        });
++
++        symsys->set_graphics_driver(graphics_driver.get());
++        symsys->initialize_user_parties();
++
++        manager::packages *pkgmngr = symsys->get_packages();
++        pkgmngr->load_registries();
++        pkgmngr->migrate_legacy_registries();
++
++        register_draw_callback();
++        stage_two_inited = true;
++
++        return true;
++    }
++
++    void emulator::register_draw_callback() {
++        if (!winserv) {
++            return;
++        }
++
++        epoc::screen *screens = winserv->get_screens();
++        while (screens) {
++            const std::size_t handle = screens->add_screen_redraw_callback(this, [](void *userdata, epoc::screen *scr, const bool is_dsa) {
++                emulator *state = reinterpret_cast<emulator *>(userdata);
++                if (!state->graphics_driver || !state->display) {
++                    return;
++                }
++
++                // Wait for the previous present before queueing another frame, so input does not lag behind.
++                state->graphics_driver->wait_for(&state->present_status);
++
++                drivers::graphics_command_builder builder;
++                state->draw(builder, scr, state->display->width(), state->display->height());
++
++                state->present_status = -100;
++                builder.present(&state->present_status);
++
++                drivers::command_list list = builder.retrieve_command_list();
++                state->graphics_driver->submit_command_list(list);
++            });
++
++            screen_change_handles.push_back(handle);
++            screens = screens->next;
++        }
++    }
++
++    void emulator::draw(drivers::graphics_command_builder &builder, epoc::screen *scr, const int window_width, const int window_height) {
++        const eka2l1::vec2 swapchain_size(window_width, window_height);
++        eka2l1::rect viewport;
++        viewport.size = swapchain_size;
++
++        builder.set_swapchain_size(swapchain_size);
++        builder.backup_state();
++        builder.bind_bitmap(0);
++
++        builder.set_feature(drivers::graphics_feature::cull, false);
++        builder.set_feature(drivers::graphics_feature::depth_test, false);
++        builder.set_feature(drivers::graphics_feature::blend, false);
++        builder.set_feature(drivers::graphics_feature::clipping, false);
++        builder.set_feature(drivers::graphics_feature::stencil_test, false);
++        builder.set_viewport(viewport);
++
++        builder.clear({ 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f }, drivers::draw_buffer_bit_color_buffer);
++
++        if (scr) {
++            const epoc::config::screen_mode &mode = scr->current_mode();
++            const eka2l1::vec2 size = mode.size;
++
++            eka2l1::rect src;
++            src.size = size;
++
++            int width = size.x;
++            int height = size.y;
++
++            switch (opts.picture) {
++            case picture_mode::fit:
++                // Fill the height, keep the aspect ratio; fall back to the width if that is what limits.
++                width = size.x * swapchain_size.y / common::max(1, size.y);
++                height = swapchain_size.y;
++                if (width > swapchain_size.x) {
++                    width = swapchain_size.x;
++                    height = size.y * swapchain_size.x / common::max(1, size.x);
++                }
++                break;
++
++            case picture_mode::stretch:
++                width = swapchain_size.x;
++                height = swapchain_size.y;
++                break;
++
++            case picture_mode::centered:
++            default:
++                break;
++            }
++
++            const int x = (swapchain_size.x - width) / 2;
++            const int y = (swapchain_size.y - height) / 2;
++
++            const float scale_x = static_cast<float>(width) / static_cast<float>(common::max(1, size.x));
++            const float scale_y = static_cast<float>(height) / static_cast<float>(common::max(1, size.y));
++            scr->set_native_scale_factor(symsys->get_graphics_driver(), scale_x, scale_y);
++
++            scr->absolute_pos.x = x;
++            scr->absolute_pos.y = y;
++
++            eka2l1::rect dest;
++            dest.top = eka2l1::vec2(x, y);
++            dest.size = eka2l1::vec2(width, height);
++
++            drivers::advance_draw_pos_around_origin(dest, scr->ui_rotation);
++
++            if (scr->ui_rotation % 180 != 0) {
++                std::swap(dest.size.x, dest.size.y);
++                std::swap(src.size.x, src.size.y);
++            }
++
++            src.size *= scr->display_scale_factor;
++
++            const drivers::filter_option filter = opts.nearest ? drivers::filter_option::nearest : drivers::filter_option::linear;
++            builder.set_texture_filter(scr->screen_texture, true, filter);
++            builder.set_texture_filter(scr->screen_texture, false, filter);
++            builder.draw_bitmap(scr->screen_texture, 0, dest, src, eka2l1::vec2(0, 0), static_cast<float>(scr->ui_rotation), 0);
++        }
++
++        builder.load_backup_state();
++    }
++
++    // Threads -------------------------------------------------------------------------------------------------------------------
++
++    void emulator::start_threads() {
++        graphics_init_done.reset();
++
++        graphics_thread = std::thread([this]() {
++            common::set_thread_name(GRAPHICS_THREAD_NAME);
++            common::set_thread_priority(common::thread_priority_high);
++
++            graphics_init_done.set();
++            graphics_driver->run();
++        });
++
++        graphics_init_done.wait();
++
++        os_thread = std::thread([this]() {
++            common::set_thread_name(OS_THREAD_NAME);
++            common::set_thread_priority(common::thread_priority_high);
++
++            while (!should_emu_quit) {
++                symsys->loop();
++
++                if (symsys->should_exit()) {
++                    should_emu_quit = true;
++                }
++            }
++        });
++    }
++
++    void emulator::stop_threads() {
++        should_emu_quit = true;
++
++        // The OS thread may be inside the screen redraw callback, waiting for a present: aborting the graphics
++        // driver releases it (and drops every command list from here on), as the Qt frontend's quit does.
++        if (graphics_driver) {
++            graphics_driver->abort();
++        }
++
++        if (os_thread.joinable()) {
++            os_thread.join();
++        }
++
++        // The kernel's teardown still talks to the drivers (audio streams closed, bitmaps destroyed): the system
++        // goes first, the drivers after it.
++        symsys.reset();
++        winserv = nullptr;
++        alserv = nullptr;
++
++        if (graphics_thread.joinable()) {
++            graphics_thread.join();
++        }
++
++        graphics_driver.reset();
++        audio_driver.reset();
++        sensor_driver.reset();
++    }
++
++    // Applications ----------------------------------------------------------------------------------------------------------------
++
++    bool emulator::launch_app(const std::uint32_t uid) {
++        if (!alserv) {
++            LOG_ERROR(FRONTEND_CMDLINE, "No application list server: is a device installed and booted?");
++            return false;
++        }
++
++        apa_app_registry *reg = alserv->get_registration(uid);
++        if (!reg) {
++            LOG_ERROR(FRONTEND_CMDLINE, "No application with UID 0x{:08X} is registered", uid);
++            return false;
++        }
++
++        kernel_system *kern = symsys->get_kernel_system();
++        epoc::apa::command_line cmdline;
++
++        kern->lock();
++        const bool result = alserv->launch_app(*reg, cmdline, nullptr, [this](kernel::process *pr) {
++            LOG_INFO(FRONTEND_CMDLINE, "The application exited");
++            should_emu_quit = true;
++        });
++        kern->unlock();
++
++        if (result) {
++            LOG_INFO(FRONTEND_CMDLINE, "Launched 0x{:08X}: {}", uid, common::ucs2_to_utf8(reg->mandatory_info.long_caption.to_std_string(nullptr)));
++        }
++
++        return result;
++    }
++
++    bool emulator::install_game_card(const std::string &path, std::uint32_t &uid, int &error) {
++        std::string game_name;
++        error = static_cast<int>(symsys->install_ngage_game_card(path, [&](std::string name) { game_name = name; }, nullptr));
++
++        if (error != ngage_game_card_install_success) {
++            LOG_ERROR(FRONTEND_CMDLINE, "Installing the game card {} failed with code {}", path, error);
++            return false;
++        }
++
++        apa_app_registry reg;
++        if (!symsys->get_ngage_game_info_mounted(reg)) {
++            LOG_ERROR(FRONTEND_CMDLINE, "The game card installed but its application is not registered");
++            return false;
++        }
++
++        uid = reg.mandatory_info.uid;
++        LOG_INFO(FRONTEND_CMDLINE, "Game card installed: {} (UID 0x{:08X})", game_name, uid);
++        return true;
++    }
++
++    int emulator::install_device(const std::string &rom_path, const std::string &rpkg_path) {
++        device_manager *dvcmngr = symsys->get_device_manager();
++
++        const std::string rom_resident_path = eka2l1::add_path(conf.storage, "roms");
++        const std::string drives_z_path = eka2l1::add_path(conf.storage, "drives/z");
++
++        const int result = static_cast<int>(loader::install_rom_with_optional_rpkg(dvcmngr, rom_path, rpkg_path, rom_resident_path,
++            drives_z_path, false, nullptr, nullptr));
++
++        if (result == device_installation_none) {
++            dvcmngr->save_devices();
++            LOG_INFO(FRONTEND_CMDLINE, "Device installed from {} ({} device(s) now)", rom_path, dvcmngr->total());
++        } else {
++            LOG_ERROR(FRONTEND_CMDLINE, "Installing the device from {} failed with code {}", rom_path, result);
++        }
++
++        return result;
++    }
++
++    void emulator::list_apps() {
++        if (!alserv) {
++            LOG_ERROR(FRONTEND_CMDLINE, "No application list server: is a device installed?");
++            return;
++        }
++
++        std::vector<apa_app_registry> &regs = alserv->get_registerations();
++        std::size_t hidden = 0;
++
++        for (auto &reg : regs) {
++            if (reg.caps.is_hidden) {
++                hidden++;
++                continue;
++            }
++
++            LOG_INFO(FRONTEND_CMDLINE, "0x{:08X}  {}  ({})", reg.mandatory_info.uid,
++                common::ucs2_to_utf8(reg.mandatory_info.long_caption.to_std_string(nullptr)),
++                common::ucs2_to_utf8(reg.mandatory_info.app_path.to_std_string(nullptr)));
++        }
++
++        LOG_INFO(FRONTEND_CMDLINE, "{} application(s) registered, {} hidden", regs.size(), hidden);
++    }
++
++    void emulator::list_devices() {
++        device_manager *dvcmngr = symsys->get_device_manager();
++        int index = 0;
++        for (auto &dvc : dvcmngr->get_devices()) {
++            LOG_INFO(FRONTEND_CMDLINE, "{}: {} {} ({}){}", index, dvc.manufacturer, dvc.model, dvc.firmware_code,
++                (index == conf.device) ? "  <- current" : "");
++            index++;
++        }
++
++        if (index == 0) {
++            LOG_INFO(FRONTEND_CMDLINE, "No device installed");
++        }
++    }
++
++    void emulator::key_event(const int linux_key, const bool pressed) {
++        if (!winserv) {
++            return;
++        }
++
++        // A `key` event's code goes through the configuration's key table (Linux key code to Symbian scan code);
++        // a `key_raw` event's code would be taken as the scan code itself.
++        drivers::input_event evt;
++        evt.type_ = drivers::input_event_type::key;
++        evt.key_.state_ = pressed ? drivers::key_state::pressed : drivers::key_state::released;
++        evt.key_.code_ = linux_key;
++        winserv->queue_input_from_driver(evt);
++    }
++}

@@ -1,0 +1,66 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Stand-in for FunKey-OS's opkrun: mounts the OPK at /opk (squashfs, read-only)
+# and, as opkrun.c does, runs the desktop entry's Exec from /opk, split on
+# spaces, with %f replaced by the file's real path or, without a file, dropped
+# together with every argument after it; a program in the OPK runs as
+# ./<name>. Runs `keymap rom`, then the program with its PID recorded, waits,
+# erases the PID, runs `keymap default` and unmounts the OPK.
+# usage: opkrun [-m <desktop file>] <opk> [file]
+log=/tmp/funkey-os.log
+up() { cut -d' ' -f1 /proc/uptime; }
+metadata=""
+if [ "$1" = -m ]; then
+	metadata="$2"
+	shift 2
+fi
+opk="$1"
+file="$2"
+mkdir -p /opk
+if ! mount -t squashfs -o loop,ro "$opk" /opk; then
+	echo "$(up) opkrun: cannot mount $opk" >> "$log"
+	exit 1
+fi
+if [ -n "$metadata" ]; then
+	desktop="/opk/$metadata"
+else
+	desktop="$(ls /opk/*.funkey-s.desktop | head -n 1)"
+fi
+words="$(sed -n 's/^Exec=//p' "$desktop" | head -n 1 | tr -d '\r')"
+rom=""
+set -f
+set --
+for word in $words; do
+	if [ "$word" = "%f" ]; then
+		[ -n "$file" ] || break
+		rom="$(realpath "$file")"
+		set -- "$@" "$rom"
+	else
+		set -- "$@" "$word"
+	fi
+done
+set +f
+cd /opk || exit 1
+echo "$(up) opkrun: $desktop: $(printf "'%s' " "$@")" >> "$log"
+if [ -n "$rom" ]; then
+	keymap rom "$rom"
+else
+	keymap rom
+fi
+program="$1"
+shift
+case "$program" in
+	*/*) ;;
+	*) [ -x "$program" ] && program="./$program" ;;
+esac
+"$program" "$@" &
+son=$!
+pid record "$son"
+wait "$son"
+status=$?
+pid erase
+cd /
+keymap default
+umount /opk 2>/dev/null
+echo "$(up) opkrun: status $status" >> "$log"
+exit $status

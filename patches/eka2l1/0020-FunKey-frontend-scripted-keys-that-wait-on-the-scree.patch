@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Tue, 27 Oct 2026 10:32:40 -0400
+Subject: [PATCH] FunKey: frontend: scripted keys that wait on the screen
+
+Under QEMU and in the test VM, Game A's character creation went
+wrong at a different step in every scripted run: a press now and then
+went unseen, a long press counted several times (the game repeats a
+held direction or A by itself: a one-second press moved the name grid's
+cursor three rows), and the screens took from seconds to over a minute
+to appear depending on the load, so presses at fixed times landed on
+the wrong screen.
+
+A key written <button>!<seconds> now waits for the screen: it is
+pressed once the screen has been steady for two seconds and two frames
+(30 s at most), held for its hold time and one frame, and pressed again
+if the screen has not changed within <seconds> of the press, five
+presses at most. "Changed" means more than 24 pixels by more than 40 in
+a channel, more than a blinking text cursor makes. Each such key logs
+when it took effect. While such keys exist the present callback keeps a
+copy of the last frame; otherwise nothing changes.
+---
+ src/emu/funkey/include/funkey/state.h |  15 +++
+ src/emu/funkey/src/main.cpp           | 167 ++++++++++++++++++++++----
+ src/emu/funkey/src/state.cpp          |   7 ++
+ 3 files changed, 168 insertions(+), 21 deletions(-)
+
+diff --git a/src/emu/funkey/include/funkey/state.h b/src/emu/funkey/include/funkey/state.h
+index 0f8fe667c..374507708 100755
+--- a/src/emu/funkey/include/funkey/state.h
++++ b/src/emu/funkey/include/funkey/state.h
+@@ -23,6 +23,7 @@
+ #include <atomic>
+ #include <cstdint>
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <thread>
+ #include <vector>
+@@ -69,6 +70,8 @@ namespace eka2l1::funkey {
+         double at;
+         double hold;
+         int key;
++        double retry = 0;  ///< with <button>!<seconds>: wait for a steady screen, press again if it does not change
++        std::string name;
+     };
+ 
+     struct options {
+@@ -120,6 +123,18 @@ namespace eka2l1::funkey {
+         std::atomic<bool> should_emu_quit;
+         std::atomic<bool> stage_two_inited;
+         std::atomic<std::uint64_t> frames_presented;
++
++        /**
++         * A copy of the last frame presented, kept while scripted keys wait on the screen (watch_screen, main.cpp).
++         */
++        struct screen_copy {
++            std::mutex lock;
++            std::vector<std::uint32_t> pixels;
++            int width = 0;
++            int height = 0;
++            std::uint64_t frame = 0;
++        } screen;
++        std::atomic<bool> watch_screen{ false };
+         int present_status;
+ 
+         common::event graphics_init_done;
+diff --git a/src/emu/funkey/src/main.cpp b/src/emu/funkey/src/main.cpp
+index 07f43bcba..5169304e4 100755
+--- a/src/emu/funkey/src/main.cpp
++++ b/src/emu/funkey/src/main.cpp
+@@ -64,7 +64,43 @@ namespace {
+     // Set by the Menu key (and the run limits): end the main loop.
+     std::atomic<bool> signal_quit{ false };
+ 
+-    // A list of scripted presses, <seconds>:<button>[:<hold seconds>],...; sorted by time.
++    // A frame presented, as the screen watch copies it.
++    struct frame_copy {
++        std::vector<std::uint32_t> pixels;
++        int width = 0;
++        int height = 0;
++    };
++
++    // Whether two frames differ by more than a blinking text cursor does: more than 24 pixels, each by more than 40
++    // in a colour channel. A frame of another size, or a missing one, counts as different.
++    bool screen_changed(const frame_copy &a, const frame_copy &b) {
++        if ((a.pixels.size() != b.pixels.size()) || (a.width != b.width)) {
++            return true;
++        }
++
++        int changed = 0;
++        for (std::size_t i = 0; i < a.pixels.size(); i++) {
++            const std::uint32_t x = a.pixels[i];
++            const std::uint32_t y = b.pixels[i];
++            if (x == y) {
++                continue;
++            }
++
++            for (int shift = 0; shift < 24; shift += 8) {
++                const int d = static_cast<int>((x >> shift) & 0xFF) - static_cast<int>((y >> shift) & 0xFF);
++                if ((d > 40) || (d < -40)) {
++                    if (++changed > 24) {
++                        return true;
++                    }
++                    break;
++                }
++            }
++        }
++
++        return false;
++    }
++
++    // A list of scripted presses, <seconds>:<button>[!<retry seconds>][:<hold seconds>],...; sorted by time.
+     bool parse_keys(const std::string &list, const char *what, std::vector<eka2l1::funkey::scripted_key> &out) {
+         std::stringstream ss(list);
+         std::string item;
+@@ -89,6 +125,16 @@ namespace {
+                 button = button.substr(0, second);
+             }
+ 
++            const std::size_t bang = button.find('!');
++            if (bang != std::string::npos) {
++                sk.retry = (bang + 1 < button.size()) ? std::atof(button.substr(bang + 1).c_str()) : 20.0;
++                if (sk.retry <= 0) {
++                    sk.retry = 20.0;
++                }
++                button = button.substr(0, bang);
++            }
++            sk.name = button;
++
+             sk.key = eka2l1::funkey::funkey_key_from_name(button);
+             if (sk.key == 0) {
+                 std::fprintf(stderr, "%s: unknown button '%s'\n", what, button.c_str());
+@@ -262,6 +308,11 @@ int main(int argc, char **argv) {
+     if (state.opts.keys.empty() && env_keys && *env_keys && !parse_keys(env_keys, "EKA2L1_KEYS", state.opts.keys)) {
+         return 2;
+     }
++    for (const auto &sk : state.opts.keys) {
++        if (sk.retry > 0) {
++            state.watch_screen = true;
++        }
++    }
+ 
+     std::string start_dir;
+     if (common::get_current_directory(start_dir)) {
+@@ -386,13 +437,26 @@ int main(int argc, char **argv) {
+     // Scripted keys, played in order: each is pressed at its time, but not before the game has presented a frame
+     // since the previous one was released, and held for its hold time and until the game has presented two frames
+     // (at most 3 s more). A slow emulator (QEMU, the test VM) presents a frame every few hundred milliseconds, and a
+-    // game that reads the key state once per frame misses a shorter press; the key repeat waits 10 s meanwhile. Shots
+-    // are each taken once.
++    // game that reads the key state once per frame misses a shorter press; the key repeat waits 10 s meanwhile.
++    // A key written <button>!<seconds> also waits for the screen: it is pressed once the screen has been steady for
++    // two seconds and two frames (30 s at most), held for its hold time and one frame, 0.25 s more at most (Game A
++    // repeats a held key by itself), and pressed again if the screen has not changed within <seconds> of the press
++    // (five presses at most).
++    // Under emulation a press can be missed and a screen can take a minute to appear. Shots are each taken once.
++    enum class key_phase { wait, held, effect };
++    key_phase phase = key_phase::wait;
+     std::size_t next_key = 0;
+-    bool key_held = false;
++    int key_presses = 0;
+     double key_down_at = 0;
++    double key_wait_since = -1;
+     std::uint64_t key_down_frame = 0;
+     std::uint64_t key_up_frame = 0;
++    frame_copy screen_now;
++    frame_copy screen_reference;
++    frame_copy screen_at_press;
++    std::uint64_t screen_frame = 0;
++    double screen_changed_at = 0;
++    std::uint64_t frames_unchanged = 0;
+     if (!state.opts.keys.empty()) {
+         LOG_INFO(FRONTEND_CMDLINE, "{} scripted key presses, the last at {} s", state.opts.keys.size(), state.opts.keys.back().at);
+     }
+@@ -424,29 +488,90 @@ int main(int argc, char **argv) {
+             }
+         }
+ 
+-        if (key_held) {
+-            const eka2l1::funkey::scripted_key &sk = state.opts.keys[next_key - 1];
+-            const std::uint64_t frames = state.frames_presented;
+-            if ((seconds >= key_down_at + sk.hold) && ((frames >= key_down_frame + 2) || (seconds >= key_down_at + sk.hold + 3.0))) {
+-                state.key_event(sk.key, false);
+-                key_held = false;
+-                key_up_frame = frames;
++        if (state.watch_screen) {
++            frame_copy latest;
++            {
++                const std::lock_guard<std::mutex> guard(state.screen.lock);
++                if (state.screen.frame != screen_frame) {
++                    screen_frame = state.screen.frame;
++                    latest.pixels = state.screen.pixels;
++                    latest.width = state.screen.width;
++                    latest.height = state.screen.height;
++                }
++            }
++            if (!latest.pixels.empty()) {
++                // Against the last frame that counted as a change, not the previous one: a slow fade changes each frame
++                // by less than the threshold, and would look steady.
++                if (screen_changed(screen_reference, latest)) {
++                    screen_changed_at = seconds;
++                    frames_unchanged = 0;
++                    screen_reference = latest;
++                } else {
++                    frames_unchanged++;
++                }
++                screen_now = std::move(latest);
+             }
+         }
+-        if (!key_held && (next_key < state.opts.keys.size())) {
++
++        if (next_key < state.opts.keys.size()) {
+             const eka2l1::funkey::scripted_key &sk = state.opts.keys[next_key];
+             const std::uint64_t frames = state.frames_presented;
+-            if ((seconds >= sk.at) && ((frames > key_up_frame) || (seconds >= sk.at + 3.0))) {
+-                // Held over two frames, a key would repeat (after 0.3 s): a scripted press is one press. Set at
+-                // every press, in case the game set a rate of its own.
+-                if (state.winserv) {
+-                    state.winserv->set_keyboard_repeat_rate(10000000, 100000);
++
++            if (phase == key_phase::wait) {
++                bool ready = (seconds >= sk.at) && ((frames > key_up_frame) || (seconds >= sk.at + 3.0));
++                if (ready && (sk.retry > 0)) {
++                    if (key_wait_since < 0) {
++                        key_wait_since = seconds;
++                    }
++                    ready = ((seconds - screen_changed_at >= 2.0) && (frames_unchanged >= 2)) || (seconds - key_wait_since >= 30.0);
++                }
++                if (ready) {
++                    // Held over two frames, a key would repeat (after 0.3 s): a scripted press is one press. Set at
++                    // every press, in case the game set a rate of its own.
++                    if (state.winserv) {
++                        state.winserv->set_keyboard_repeat_rate(10000000, 100000);
++                    }
++                    state.key_event(sk.key, true);
++                    phase = key_phase::held;
++                    key_down_at = seconds;
++                    key_down_frame = frames;
++                    key_wait_since = -1;
++                    screen_at_press = screen_now;
++                    key_presses++;
+                 }
+-                state.key_event(sk.key, true);
+-                key_held = true;
+-                key_down_at = seconds;
+-                key_down_frame = frames;
++            } else if (phase == key_phase::held) {
++                // One frame for a key that waits on the screen: the game repeats a held key by itself, and a press it
++                // did not see is pressed again.
++                const std::uint64_t min_frames = (sk.retry > 0) ? 1 : 2;
++                const double max_wait = (sk.retry > 0) ? 0.25 : 3.0;
++                if ((seconds >= key_down_at + sk.hold) && ((frames >= key_down_frame + min_frames) || (seconds >= key_down_at + sk.hold + max_wait))) {
++                    state.key_event(sk.key, false);
++                    key_up_frame = frames;
++                    if (sk.retry > 0) {
++                        phase = key_phase::effect;
++                    } else {
++                        phase = key_phase::wait;
++                        next_key++;
++                        key_presses = 0;
++                    }
++                }
++            } else if (screen_changed(screen_at_press, screen_now)) {
++                LOG_INFO(FRONTEND_CMDLINE, "Scripted key {} ({}) took effect at {:.1f} s, after {} press(es)", next_key + 1, sk.name,
++                    seconds, key_presses);
++                phase = key_phase::wait;
+                 next_key++;
++                key_presses = 0;
++            } else if (seconds >= key_down_at + sk.retry) {
++                if (key_presses >= 5) {
++                    LOG_WARN(FRONTEND_CMDLINE, "Scripted key {} ({}): no change on the screen after {} presses, going on", next_key + 1,
++                        sk.name, key_presses);
++                    next_key++;
++                    key_presses = 0;
++                } else {
++                    LOG_INFO(FRONTEND_CMDLINE, "Scripted key {} ({}): no change on the screen {:.0f} s after the press, pressing again",
++                        next_key + 1, sk.name, sk.retry);
++                }
++                phase = key_phase::wait;
+             }
+         }
+ 
+diff --git a/src/emu/funkey/src/state.cpp b/src/emu/funkey/src/state.cpp
+index b342bd407..a872a5267 100755
+--- a/src/emu/funkey/src/state.cpp
++++ b/src/emu/funkey/src/state.cpp
+@@ -286,6 +286,13 @@ namespace eka2l1::funkey {
+             }
+ 
+             const std::uint64_t frame = ++frames_presented;
++            if (watch_screen.load(std::memory_order_relaxed)) {
++                const std::lock_guard<std::mutex> guard(screen.lock);
++                screen.pixels.assign(rgba, rgba + static_cast<std::size_t>(width) * height);
++                screen.width = width;
++                screen.height = height;
++                screen.frame = frame;
++            }
+             if (frame_marks) {
+                 const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - marks_start).count();

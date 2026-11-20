@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Thu, 29 Oct 2026 17:50:22 -0400
+Subject: [PATCH] FunKey frontend: only a game faster than the screen waits for
+ composites
+
+The frontend sets pace_only_fast_window_clients: on the FunKey every game
+draws slower than 60 frames a second, so the wait for the next frame
+boundary after each window update was time with nothing to run.
+EKA2L1_FRAME_PACING=boundary keeps the wait.
+---
+ src/emu/funkey/src/state.cpp | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/emu/funkey/src/state.cpp b/src/emu/funkey/src/state.cpp
+index d74108e01..bdcbcefa0 100644
+--- a/src/emu/funkey/src/state.cpp
++++ b/src/emu/funkey/src/state.cpp
+@@ -39,6 +39,7 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <cstdlib>
++#include <cstring>
+ #include <drivers/graphics/backend/soft/graphics_soft.h>
+ #include <drivers/input/common.h>
+ #include <drivers/itc.h>
+@@ -120,6 +121,15 @@ namespace eka2l1::funkey {
+         LOG_INFO(FRONTEND_CMDLINE, "Timer events: {}", conf.timer_events_on_emulator_thread ? "on the emulator's thread"
+             : "on a thread of their own");
+ 
++        // After every window update the window server held the game back until the next 1/60 s boundary, as a frame
++        // limit; every game draws slower than that here, and the wait was time with nothing to run
++        // (EKA2L1_FRAME_PACING=boundary keeps it).
++        const char *pacing = std::getenv("EKA2L1_FRAME_PACING");
++        conf.pace_only_fast_window_clients = !pacing || (std::strcmp(pacing, "boundary") != 0);
++        LOG_INFO(FRONTEND_CMDLINE, "Window updates: {}", conf.pace_only_fast_window_clients
++            ? "the game waits for the next composite only when it draws faster than the screen refreshes"
++            : "the game waits for the next composite");
++
+         system_create_components comp;
+         comp.audio_ = nullptr;
+         comp.graphics_ = nullptr;

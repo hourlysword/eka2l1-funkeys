@@ -1,0 +1,211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Thu, 29 Oct 2026 17:50:22 -0400
+Subject: [PATCH] Drivers: present a bitmap as the frame
+
+graphics_command_builder::present_bitmap presents a bitmap as the frame:
+its source rectangle scaled into a destination rectangle of a
+swapchain-size picture, the rest black, with no swapchain for the frontend
+to draw it into first. The software driver hands the bitmap, unscaled, to a
+present-bitmap callback, so that the frontend can scale and convert it into
+its output in one pass; without such a callback the swapchain goes out, as
+with present().
+---
+ .../graphics/backend/soft/graphics_soft.h     | 15 ++++-
+ .../include/drivers/graphics/graphics.h       |  3 +-
+ src/emu/drivers/include/drivers/itc.h         |  9 +++
+ .../graphics/backend/soft/graphics_soft.cpp   | 65 +++++++++++++++++++
+ src/emu/drivers/src/itc.cpp                   | 11 ++++
+ 5 files changed, 101 insertions(+), 2 deletions(-)
+
+diff --git a/src/emu/drivers/include/drivers/graphics/backend/soft/graphics_soft.h b/src/emu/drivers/include/drivers/graphics/backend/soft/graphics_soft.h
+index 54b7b443e..3779ed212 100755
+--- a/src/emu/drivers/include/drivers/graphics/backend/soft/graphics_soft.h
++++ b/src/emu/drivers/include/drivers/graphics/backend/soft/graphics_soft.h
+@@ -48,12 +48,18 @@ namespace eka2l1::drivers {
+      * bitmap is used as a texture again is not needed and the flag is ignored.
+      *
+      * The frame goes out through the present callback the frontend sets: a pointer to swapchain-size RGBA pixels,
+-     * valid for the call only.
++     * valid for the call only. A bitmap presented as the frame (present_bitmap) goes to the present-bitmap callback
++     * instead, unscaled: the frontend scales it into its output itself, with no swapchain in between.
+      */
+     class soft_graphics_driver : public shared_graphics_driver {
+     public:
+         using present_callback = std::function<void(const std::uint32_t *rgba, const int width, const int height)>;
+ 
++        // A bitmap presented as the frame: its RGBA pixels, rows top-down, `width` to a row, valid for the call only.
++        // Its source rectangle goes to the destination rectangle of a picture_size picture, the rest of which is black.
++        using present_bitmap_callback = std::function<void(const std::uint32_t *rgba, const int width, const int height,
++            const eka2l1::rect &source_rect, const eka2l1::rect &dest_rect, const eka2l1::vec2 &picture_size)>;
++
+     private:
+         struct saved_state {
+             eka2l1::rect viewport;
+@@ -106,6 +112,8 @@ namespace eka2l1::drivers {
+ 
+         std::string upscale_shader_;
+         present_callback present_cb_;
++        present_bitmap_callback present_bitmap_cb_;
++        std::vector<std::uint32_t> present_copy_;
+         std::bitset<128> unimplemented_logged_;
+ 
+         // The texture drawing goes to: the bound bitmap's, else the swapchain's.
+@@ -166,6 +174,7 @@ namespace eka2l1::drivers {
+         void set_pen_style(command &cmd);
+         void set_point_size(command &cmd);
+         void display(command &cmd);
++        void present_bitmap(command &cmd);
+         void read_framebuffer(command &cmd);
+         void save_state();
+         void load_state();
+@@ -178,6 +187,10 @@ namespace eka2l1::drivers {
+             present_cb_ = std::move(callback);
+         }
+ 
++        void set_present_bitmap_callback(present_bitmap_callback callback) {
++            present_bitmap_cb_ = std::move(callback);
++        }
++
+         // Called by soft_framebuffer when it is bound, unbound or destroyed.
+         void on_framebuffer_bound(soft_framebuffer *fb, const framebuffer_bind_type type);
+         void on_framebuffer_unbound(soft_framebuffer *fb);
+diff --git a/src/emu/drivers/include/drivers/graphics/graphics.h b/src/emu/drivers/include/drivers/graphics/graphics.h
+index fe689e8e6..de1ffe628 100644
+--- a/src/emu/drivers/include/drivers/graphics/graphics.h
++++ b/src/emu/drivers/include/drivers/graphics/graphics.h
+@@ -106,7 +106,8 @@ namespace eka2l1::drivers {
+         graphics_driver_read_framebuffer,
+         graphics_driver_backup_state, // Backup all possible state to a struct
+         graphics_driver_restore_state, // Restore previously backup data
+-        graphics_driver_copy_framebuffer_to_texture
++        graphics_driver_copy_framebuffer_to_texture,
++        graphics_driver_present_bitmap // A bitmap as the frame, scaled by the frontend (software driver)
+     };
+ 
+     enum graphics_driver_extension {
+diff --git a/src/emu/drivers/include/drivers/itc.h b/src/emu/drivers/include/drivers/itc.h
+index 9de4fa2a2..a0020bd2b 100644
+--- a/src/emu/drivers/include/drivers/itc.h
++++ b/src/emu/drivers/include/drivers/itc.h
+@@ -564,6 +564,15 @@ namespace eka2l1::drivers {
+          */
+         void present(int *status);
+ 
++        /**
++         * \brief Present a bitmap as the frame: its source rectangle scaled into the destination rectangle of a
++         *        swapchain-size picture, the rest of it black.
++         *
++         * The software driver hands the bitmap to its present-bitmap callback, so that the frontend scales and
++         * converts it into its output in one pass; without such a callback the swapchain goes out, as with present().
++         */
++        void present_bitmap(drivers::handle h, const eka2l1::rect &dest_rect, const eka2l1::rect &source_rect, int *status);
++
+         /**
+          * \brief Destroy an object.
+          *
+diff --git a/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp b/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
+index 7f5161bae..fc956ef82 100644
+--- a/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
++++ b/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
+@@ -1014,6 +1014,67 @@ namespace eka2l1::drivers {
+         finish(cmd.status_, 0);
+     }
+ 
++    void soft_graphics_driver::present_bitmap(command &cmd) {
++        const drivers::handle h = static_cast<drivers::handle>(cmd.data_[0]);
++        eka2l1::rect dest_rect;
++        eka2l1::rect source_rect;
++
++        unpack_u64_to_2u32(cmd.data_[1], dest_rect.top.x, dest_rect.top.y);
++        unpack_u64_to_2u32(cmd.data_[2], dest_rect.size.x, dest_rect.size.y);
++        unpack_u64_to_2u32(cmd.data_[3], source_rect.top.x, source_rect.top.y);
++        unpack_u64_to_2u32(cmd.data_[4], source_rect.size.x, source_rect.size.y);
++
++        bitmap *bmp = get_bitmap(h);
++        const soft_texture *source = bmp ? reinterpret_cast<soft_texture *>(bmp->tex.get())
++            : reinterpret_cast<soft_texture *>(get_graphics_object(h));
++
++        if (!present_bitmap_cb_ || !source || !source->has_pixels()) {
++            // No one to hand it to: the swapchain goes out, as with present().
++            display(cmd);
++            return;
++        }
++
++        // Empty sizes as draw_bitmap takes them: the whole source, at its own size.
++        if (source_rect.size.x == 0) {
++            source_rect.size.x = source->width();
++        }
++
++        if (source_rect.size.y == 0) {
++            source_rect.size.y = source->height();
++        }
++
++        if (dest_rect.size.x == 0) {
++            dest_rect.size.x = source_rect.size.x;
++        }
++
++        if (dest_rect.size.y == 0) {
++            dest_rect.size.y = source_rect.size.y;
++        }
++
++        const std::uint32_t *pixels = source->pixels();
++        if (!source->has_identity_swizzle()) {
++            // Through the swizzle, as a draw reads it.
++            const int w = source->width();
++            const int hgt = source->height();
++            present_copy_.resize(static_cast<std::size_t>(w) * hgt);
++            for (int y = 0; y < hgt; y++) {
++                for (int x = 0; x < w; x++) {
++                    present_copy_[static_cast<std::size_t>(y) * w + x] = source->fetch(x, y);
++                }
++            }
++
++            pixels = present_copy_.data();
++        }
++
++        present_bitmap_cb_(pixels, source->width(), source->height(), source_rect, dest_rect, swapchain_size);
++
++        if (disp_hook_) {
++            disp_hook_();
++        }
++
++        finish(cmd.status_, 0);
++    }
++
+     void soft_graphics_driver::read_framebuffer(command &cmd) {
+         const drivers::handle h = cmd.data_[0];
+         soft_texture *source = nullptr;
+@@ -1144,6 +1205,10 @@ namespace eka2l1::drivers {
+             display(cmd);
+             break;
+ 
++        case graphics_driver_present_bitmap:
++            present_bitmap(cmd);
++            break;
++
+         case graphics_driver_draw_rectangle:
+             draw_rectangle(cmd);
+             break;
+diff --git a/src/emu/drivers/src/itc.cpp b/src/emu/drivers/src/itc.cpp
+index f0909810c..c1c547c36 100644
+--- a/src/emu/drivers/src/itc.cpp
++++ b/src/emu/drivers/src/itc.cpp
+@@ -570,6 +570,17 @@ namespace eka2l1::drivers {
+         cmd->status_ = status;
+     }
+ 
++    void graphics_command_builder::present_bitmap(drivers::handle h, const eka2l1::rect &dest_rect, const eka2l1::rect &source_rect, int *status) {
++        command *cmd = list_.retrieve_next();
++        cmd->opcode_ = graphics_driver_present_bitmap;
++        cmd->data_[0] = h;
++        cmd->data_[1] = PACK_2U32_TO_U64(dest_rect.top.x, dest_rect.top.y);
++        cmd->data_[2] = PACK_2U32_TO_U64(dest_rect.size.x, dest_rect.size.y);
++        cmd->data_[3] = PACK_2U32_TO_U64(source_rect.top.x, source_rect.top.y);
++        cmd->data_[4] = PACK_2U32_TO_U64(source_rect.size.x, source_rect.size.y);
++        cmd->status_ = status;
++    }
++
+     void graphics_command_builder::destroy(drivers::handle h) {
+         command *cmd = list_.retrieve_next();
+ 

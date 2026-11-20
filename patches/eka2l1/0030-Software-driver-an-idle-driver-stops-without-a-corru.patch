@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Wed, 28 Oct 2026 22:07:31 -0400
+Subject: [PATCH] Software driver: an idle driver stops without a
+ corrupted-list error
+
+abort() woke the driver's thread from its empty command queue before it set
+should_stop_, so a thread waiting for work took the empty pop for a broken
+list and logged "Corrupted graphics command list! Emulation halt." on an
+ordinary quit. It showed once the FunKey menu paused the emulation (the
+driver idle at the quit): the flag is now set first, still under the mutex
+the synchronous waiters check it under.
+---
+ .../drivers/src/graphics/backend/soft/graphics_soft.cpp    | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+ mode change 100755 => 100644 src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
+
+diff --git a/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp b/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
+old mode 100755
+new mode 100644
+index c0bef1598..7f5161bae
+--- a/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
++++ b/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
+@@ -1253,15 +1253,16 @@ namespace eka2l1::drivers {
+     }
+ 
+     void soft_graphics_driver::abort() {
+-        list_queue_.abort();
+-
+         {
+             // Set under the mutex that the waiters check aborted() under (send_sync_command, wait_for): set between
+-            // a waiter's check and its wait, the flag and the notification would both be missed.
++            // a waiter's check and its wait, the flag and the notification would both be missed. Set before the
++            // queue is aborted: the driver's thread, woken from an empty queue, takes the flag for a clean stop (an
++            // idle driver, as when the menu has paused the emulation, logged a corrupted command list otherwise).
+             const std::lock_guard<std::mutex> guard(mut_);
+             should_stop_ = true;
+         }
+ 
++        list_queue_.abort();
+         cond_.notify_all();
+     }
+ 

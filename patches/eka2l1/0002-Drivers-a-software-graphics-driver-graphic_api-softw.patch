@@ -1,0 +1,2463 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Mon, 26 Oct 2026 21:43:30 -0400
+Subject: [PATCH] Drivers: a software graphics driver (graphic_api::software)
+
+A graphics driver that draws on the CPU, for hosts without a GPU (the
+FunKey S). It runs the same command lists as the OpenGL driver, but only
+the immediate-mode commands the window server, the font server and the
+frontends issue: bitmaps (create, update, resize, read, destroy, bind),
+clear, brush colour, draw bitmap with a mask, brush and rotation,
+rectangles, lines and polygons with pen styles, scissor and region
+clipping, blend formulas, colour masks, state backup and restore, present.
+The GLES and OpenVG commands of the 3D emulation are accepted and ignored
+(logged once each), so an app that uses them runs and draws nothing.
+
+Textures are RGBA8 with rows top-down; uploads in the emulator's other
+formats (8-bit masks, RGB565, 24/32-bit BGR(A), 12-bit 0xRGBF, RGBA4444,
+RGB5A1) are converted on the way in and readbacks on the way out, as a GL
+driver would. Geometry is in pixels with the origin at the top left, like
+the GL driver's projection after its y flip; the flip the GL driver needs
+when a drawn bitmap is used as a texture again does not apply and is
+ignored. The frame goes out through a present callback the frontend sets.
+
+Sampling is nearest; the filter and the upscale shader name are kept but
+not applied yet.
+---
+ src/emu/drivers/CMakeLists.txt                |   10 +
+ .../graphics/backend/soft/graphics_soft.h     |  194 ++++
+ .../graphics/backend/soft/objects_soft.h      |  261 +++++
+ .../drivers/include/drivers/graphics/common.h |    3 +-
+ .../graphics/backend/soft/graphics_soft.cpp   | 1022 +++++++++++++++++
+ .../graphics/backend/soft/objects_soft.cpp    |  576 ++++++++++
+ src/emu/drivers/src/graphics/buffer.cpp       |   10 +-
+ src/emu/drivers/src/graphics/fb.cpp           |   19 +-
+ src/emu/drivers/src/graphics/graphics.cpp     |   20 +-
+ src/emu/drivers/src/graphics/input_desc.cpp   |   27 +-
+ src/emu/drivers/src/graphics/shader.cpp       |   13 +
+ src/emu/drivers/src/graphics/texture.cpp      |   26 +-
+ 12 files changed, 2144 insertions(+), 37 deletions(-)
+ create mode 100755 src/emu/drivers/include/drivers/graphics/backend/soft/graphics_soft.h
+ create mode 100755 src/emu/drivers/include/drivers/graphics/backend/soft/objects_soft.h
+ create mode 100755 src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
+ create mode 100755 src/emu/drivers/src/graphics/backend/soft/objects_soft.cpp
+
+diff --git a/src/emu/drivers/CMakeLists.txt b/src/emu/drivers/CMakeLists.txt
+index 782bfe67b..99301ee63 100644
+--- a/src/emu/drivers/CMakeLists.txt
++++ b/src/emu/drivers/CMakeLists.txt
+@@ -70,6 +70,15 @@ if (EKA2L1_IOS)
+ endif ()
+ endif ()
+ 
++# The software graphics backend: the 2D commands (bitmaps, blits, fills, lines, text through the font atlas) on the
++# CPU, presenting the frame to whatever the frontend hands it to (a framebuffer device, a file). It needs no GPU and
++# no window system. GLES/VG commands are accepted and ignored.
++set(DRIVERS_SOFT_SRC
++        include/drivers/graphics/backend/soft/graphics_soft.h
++        include/drivers/graphics/backend/soft/objects_soft.h
++        src/graphics/backend/soft/graphics_soft.cpp
++        src/graphics/backend/soft/objects_soft.cpp)
++
+ add_library(drivers
+         include/drivers/network/tls.h
+         src/network/tls.cpp
+@@ -133,6 +142,7 @@ add_library(drivers
+         ${DRIVERS_FFMPEG_SRC}
+         ${DRIVERS_HWRM_IOS_SRC}
+         ${DRIVERS_OGL_SRC}
++        ${DRIVERS_SOFT_SRC}
+         ${DRIVERS_VULKAN_SRC})
+ if (ANDROID)
+     target_sources(drivers PRIVATE
+diff --git a/src/emu/drivers/include/drivers/graphics/backend/soft/graphics_soft.h b/src/emu/drivers/include/drivers/graphics/backend/soft/graphics_soft.h
+new file mode 100755
+index 000000000..69df1a68a
+--- /dev/null
++++ b/src/emu/drivers/include/drivers/graphics/backend/soft/graphics_soft.h
+@@ -0,0 +1,194 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <drivers/graphics/backend/graphics_driver_shared.h>
++#include <drivers/graphics/backend/soft/objects_soft.h>
++
++#include <common/queue.h>
++#include <common/vecx.h>
++
++#include <atomic>
++#include <bitset>
++#include <functional>
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace eka2l1::drivers {
++    /**
++     * \brief A graphics driver that draws on the CPU.
++     *
++     * For hosts without a GPU or a window system (the FunKey S). It runs the same command lists as the OpenGL
++     * driver, but only the "immediate mode" ones the window server, the font server and the frontends issue:
++     * bitmaps, blits with masks and brushes, fills, lines and polygons with pen styles, clipping, blending, and
++     * present. The GLES and OpenVG commands of the dispatcher's 3D emulation are accepted and ignored, so an app
++     * that uses them draws nothing but still runs.
++     *
++     * Geometry is in pixels with the origin at the top left, like the GL driver's projection after its y flip;
++     * every texture is RGBA8 with rows top-down (see objects_soft.h), so the flip the GL driver needs when a drawn
++     * bitmap is used as a texture again is not needed and the flag is ignored.
++     *
++     * The frame goes out through the present callback the frontend sets: a pointer to swapchain-size RGBA pixels,
++     * valid for the call only.
++     */
++    class soft_graphics_driver : public shared_graphics_driver {
++    public:
++        using present_callback = std::function<void(const std::uint32_t *rgba, const int width, const int height)>;
++
++    private:
++        struct saved_state {
++            eka2l1::rect viewport;
++            eka2l1::rect scissor;
++            bool scissor_enabled;
++            std::vector<eka2l1::rect> region;
++            bool region_enabled;
++            bool blend_enabled;
++            blend_equation rgb_equation;
++            blend_equation a_equation;
++            blend_factor rgb_src_factor;
++            blend_factor rgb_dst_factor;
++            blend_factor a_src_factor;
++            blend_factor a_dst_factor;
++            std::uint8_t color_mask;
++            soft_framebuffer *draw_fb;
++            bitmap *binding;
++            int fb_width;
++            int fb_height;
++        };
++
++        eka2l1::request_queue<command_list> list_queue_;
++        std::atomic_bool should_stop_;
++
++        std::unique_ptr<soft_texture> swapchain_;
++        soft_framebuffer *draw_fb_;
++        soft_framebuffer *read_fb_;
++
++        eka2l1::rect viewport_;
++        eka2l1::rect scissor_;
++        bool scissor_enabled_;
++        std::vector<eka2l1::rect> region_;
++        bool region_enabled_;
++
++        bool blend_enabled_;
++        blend_equation rgb_equation_;
++        blend_equation a_equation_;
++        blend_factor rgb_src_factor_;
++        blend_factor rgb_dst_factor_;
++        blend_factor a_src_factor_;
++        blend_factor a_dst_factor_;
++        std::uint32_t blend_colour_[4];
++
++        std::uint8_t color_mask_;
++        pen_style pen_style_;
++        std::uint8_t point_size_;
++
++        saved_state backup_;
++        bool has_backup_;
++
++        std::string upscale_shader_;
++        present_callback present_cb_;
++        std::bitset<128> unimplemented_logged_;
++
++        // The texture drawing goes to: the bound bitmap's, else the swapchain's.
++        soft_texture *draw_target();
++        void ensure_swapchain();
++
++        // Is a target pixel (absolute coordinates) inside the scissor and the clip region?
++        bool pixel_visible(const int x, const int y) const;
++
++        // Blend (if enabled) and write one pixel of the target, through the colour mask.
++        void write_pixel(soft_texture *target, const int x, const int y, const std::uint32_t source);
++        std::uint32_t blend_pixel(const std::uint32_t source, const std::uint32_t dest) const;
++        std::uint32_t blend_factor_value(const blend_factor factor, const int channel, const std::uint32_t source, const std::uint32_t dest) const;
++
++        void draw_line_pixels(soft_texture *target, const eka2l1::point &start, const eka2l1::point &end, int &pattern_pos);
++        void fill_rectangle(const eka2l1::rect &rect_in_viewport);
++
++        // Command implementations
++        void clear(command &cmd);
++        void draw_bitmap(command &cmd);
++        void draw_rectangle(command &cmd);
++        void draw_line(command &cmd);
++        void draw_polygon(command &cmd);
++        void clip_rect(command &cmd);
++        void clip_region(command &cmd);
++        void set_viewport(command &cmd);
++        void set_feature(command &cmd);
++        void blend_formula(command &cmd);
++        void set_blend_colour(command &cmd);
++        void set_color_mask(command &cmd);
++        void set_pen_style(command &cmd);
++        void set_point_size(command &cmd);
++        void display(command &cmd);
++        void read_framebuffer(command &cmd);
++        void save_state();
++        void load_state();
++
++    public:
++        explicit soft_graphics_driver();
++        ~soft_graphics_driver() override;
++
++        void set_present_callback(present_callback callback) {
++            present_cb_ = std::move(callback);
++        }
++
++        // Called by soft_framebuffer when it is bound, unbound or destroyed.
++        void on_framebuffer_bound(soft_framebuffer *fb, const framebuffer_bind_type type);
++        void on_framebuffer_unbound(soft_framebuffer *fb);
++        void on_framebuffer_destroyed(soft_framebuffer *fb);
++
++        soft_framebuffer *current_draw_framebuffer() const {
++            return draw_fb_;
++        }
++
++        soft_texture *swapchain_texture() const {
++            return swapchain_.get();
++        }
++
++        // graphics_driver
++        void set_viewport(const eka2l1::rect &viewport) override;
++        void update_surface(void *new_surface) override;
++        void update_surface_size(const eka2l1::vec2 &size) override;
++        void submit_command_list(command_list &cmd_list) override;
++        void set_upscale_shader(const std::string &name) override;
++        std::string get_active_upscale_shader() const override;
++        bool support_extension(const graphics_driver_extension ext) override;
++        bool query_extension_value(const graphics_driver_extension_query query, void *data_ptr) override;
++
++        std::uint32_t max_texture_size() const override {
++            return 16384;
++        }
++
++        // driver
++        void run() override;
++        void abort() override;
++        void wait_for(int *status) override;
++
++        bool aborted() const override {
++            return should_stop_;
++        }
++
++        // shared_graphics_driver
++        void dispatch(command &cmd) override;
++        void bind_swapchain_framebuf() override;
++    };
++}
+diff --git a/src/emu/drivers/include/drivers/graphics/backend/soft/objects_soft.h b/src/emu/drivers/include/drivers/graphics/backend/soft/objects_soft.h
+new file mode 100755
+index 000000000..5bfe07118
+--- /dev/null
++++ b/src/emu/drivers/include/drivers/graphics/backend/soft/objects_soft.h
+@@ -0,0 +1,261 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <common/vecx.h>
++#include <drivers/graphics/buffer.h>
++#include <drivers/graphics/fb.h>
++#include <drivers/graphics/input_desc.h>
++#include <drivers/graphics/shader.h>
++#include <drivers/graphics/texture.h>
++
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <vector>
++
++namespace eka2l1::drivers {
++    class soft_graphics_driver;
++
++    /**
++     * The software backend keeps every texture as 8-bit RGBA, R first in memory, rows top-down. Uploads in the
++     * other formats the emulator uses (8-bit masks, RGB565, 24/32-bit BGR(A), 12-bit 0xRGBF) are converted on the
++     * way in, the way a GL driver would expand them into an RGBA8 texture; readbacks convert on the way out.
++     */
++    inline std::uint32_t soft_pack(const std::uint32_t r, const std::uint32_t g, const std::uint32_t b, const std::uint32_t a) {
++        return (r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16) | ((a & 0xFF) << 24);
++    }
++
++    inline std::uint32_t soft_red(const std::uint32_t p) { return p & 0xFF; }
++    inline std::uint32_t soft_green(const std::uint32_t p) { return (p >> 8) & 0xFF; }
++    inline std::uint32_t soft_blue(const std::uint32_t p) { return (p >> 16) & 0xFF; }
++    inline std::uint32_t soft_alpha(const std::uint32_t p) { return (p >> 24) & 0xFF; }
++
++    /**
++     * Bytes one pixel of a given upload format and data type takes. 0 for formats that have no fixed-size pixel
++     * (compressed textures), which the backend does not decode.
++     */
++    std::size_t soft_bytes_per_pixel(const texture_format format, const texture_data_type type);
++
++    /**
++     * Convert one pixel of an upload into the backend's RGBA. Channels the format lacks read as 0, alpha as 255,
++     * as a GL texture of the matching internal format would sample them.
++     */
++    std::uint32_t soft_convert_pixel(const std::uint8_t *src, const texture_format format, const texture_data_type type);
++
++    class soft_texture : public texture {
++        vec2 size_;
++        int dimensions_;
++        texture_format internal_format_;
++        texture_format format_;
++        texture_data_type data_type_;
++        bool depth_or_stencil_;
++
++        std::vector<std::uint32_t> pixels_;
++        channel_swizzles swizzle_;
++        filter_option min_filter_;
++        filter_option mag_filter_;
++        addressing_option wrap_[3];
++
++    public:
++        explicit soft_texture();
++        ~soft_texture() override = default;
++
++        bool create(graphics_driver *driver, const int dim, const int miplvl, const vec3 &size, const texture_format internal_format,
++            const texture_format format, const texture_data_type data_type, void *data, const std::size_t data_size,
++            const std::size_t pixels_per_line = 0, const std::uint32_t unpack_alignment = 4) override;
++
++        void set_filter_minmag(const bool min, const filter_option op) override;
++        void set_addressing_mode(const addressing_direction dir, const addressing_option op) override;
++        void set_channel_swizzle(channel_swizzles swizz) override;
++        void generate_mips() override;
++        void set_max_mip_level(const std::uint32_t max_mip) override;
++        void bind(graphics_driver *driver, const int binding) override;
++        void unbind(graphics_driver *driver) override;
++        void update_data(graphics_driver *driver, const int mip_lvl, const vec3 &offset, const vec3 &size, const std::size_t pixels_per_line,
++            const texture_format data_format, const texture_data_type data_type, const void *data, const std::size_t data_size,
++            const std::uint32_t unpack_alignment) override;
++
++        vec2 get_size() const override {
++            return size_;
++        }
++
++        texture_format get_format() const override {
++            return internal_format_;
++        }
++
++        texture_data_type get_data_type() const override {
++            return data_type_;
++        }
++
++        int get_total_dimensions() const override {
++            return dimensions_;
++        }
++
++        std::uint64_t driver_handle() override {
++            return reinterpret_cast<std::uint64_t>(this);
++        }
++
++        /**
++         * Allocate (or reallocate) the pixel store for a size, keeping nothing of the old contents.
++         */
++        void reset_storage(const vec2 &size);
++
++        std::uint32_t *pixels() {
++            return pixels_.data();
++        }
++
++        const std::uint32_t *pixels() const {
++            return pixels_.data();
++        }
++
++        int width() const {
++            return size_.x;
++        }
++
++        int height() const {
++            return size_.y;
++        }
++
++        bool has_pixels() const {
++            return !pixels_.empty();
++        }
++
++        bool is_depth_or_stencil() const {
++            return depth_or_stencil_;
++        }
++
++        bool nearest_filtering() const {
++            return mag_filter_ == filter_option::nearest;
++        }
++
++        /**
++         * The stored RGBA of a texel, clamped to the edges.
++         */
++        std::uint32_t fetch_raw(int x, int y) const;
++
++        /**
++         * The texel as a shader would see it: the stored RGBA through the channel swizzle.
++         */
++        std::uint32_t fetch(int x, int y) const;
++    };
++
++    class soft_renderbuffer : public renderbuffer {
++        vec2 size_;
++        texture_format format_;
++
++    public:
++        explicit soft_renderbuffer();
++        ~soft_renderbuffer() override = default;
++
++        bool create(graphics_driver *driver, const vec2 &size, const texture_format format) override;
++        void bind(graphics_driver *driver, const int binding) override;
++        void unbind(graphics_driver *driver) override;
++
++        vec2 get_size() const override {
++            return size_;
++        }
++
++        texture_format get_format() const override {
++            return format_;
++        }
++
++        std::uint64_t driver_handle() override {
++            return reinterpret_cast<std::uint64_t>(this);
++        }
++    };
++
++    class soft_framebuffer : public framebuffer {
++        std::int32_t draw_index_;
++        std::int32_t read_index_;
++        soft_graphics_driver *bound_driver_;
++
++    public:
++        explicit soft_framebuffer(const std::vector<drawable *> color_buffer_list, const std::vector<int> &face_index_of_color_buffers,
++            drawable *depth_buffer, drawable *stencil_buffer, const int face_index_of_depth_buffer, const int face_index_of_stencil_buffer);
++        ~soft_framebuffer() override;
++
++        void bind(graphics_driver *driver, const framebuffer_bind_type type_bind) override;
++        void unbind(graphics_driver *driver) override;
++
++        std::int32_t set_color_buffer(drawable *tex, const int face_index, const std::int32_t position = -1) override;
++        bool set_depth_stencil_buffer(drawable *depth, drawable *stencil, const int depth_face_index, const int stencil_face_index) override;
++        bool set_draw_buffer(const std::int32_t attachment_id) override;
++        bool set_read_buffer(const std::int32_t attachment_id) override;
++        bool remove_color_buffer(const std::int32_t position) override;
++
++        bool blit(const eka2l1::rect &source_rect, const eka2l1::rect &dest_rect, const std::uint32_t flags,
++            const filter_option copy_filter) override;
++        bool read(const texture_format type, const texture_data_type dest_format, const eka2l1::point &pos, const eka2l1::object_size &size,
++            std::uint8_t *buffer_ptr) override;
++
++        /**
++         * The texture drawing goes to (the current draw attachment), or null when none is attached or the
++         * attachment is a renderbuffer.
++         */
++        soft_texture *draw_texture() const;
++        soft_texture *read_texture() const;
++    };
++
++    /**
++     * Read a rectangle of a texture into a buffer in one of the formats the emulator reads bitmaps back in: RGBA
++     * (4 bytes a pixel), RGB565 and RGBA4444 (2 bytes a pixel, rows padded to 4 bytes as GL packs them). Rows come
++     * out top-down unless flip_rows asks for GL's bottom-up order of a default framebuffer.
++     */
++    bool soft_read_pixels(const soft_texture *source, const texture_format type, const texture_data_type dest_format,
++        const eka2l1::point &pos, const eka2l1::object_size &size, std::uint8_t *buffer_ptr, const bool flip_rows);
++
++    class soft_buffer : public buffer {
++        std::vector<std::uint8_t> data_;
++
++    public:
++        ~soft_buffer() override = default;
++
++        void bind(graphics_driver *driver) override;
++        void unbind(graphics_driver *driver) override;
++        bool create(graphics_driver *driver, const void *data, const std::size_t initial_size, const buffer_upload_hint use_hint) override;
++        void update_data(graphics_driver *driver, const void *data, const std::size_t offset, const std::size_t size) override;
++    };
++
++    // Shaders, programs and vertex layouts belong to the GLES/VG emulation, which the software backend accepts and
++    // ignores: the objects exist so that handles stay valid, and draw them nothing.
++    class soft_shader_module : public shader_module {
++    public:
++        ~soft_shader_module() override = default;
++        bool create(graphics_driver *driver, const char *data, const std::size_t size, const shader_module_type type,
++            std::string *compile_log = nullptr) override;
++    };
++
++    class soft_shader_program : public shader_program {
++    public:
++        ~soft_shader_program() override = default;
++        bool create(graphics_driver *driver, shader_module *vertex_module, shader_module *fragment_module, std::string *link_log = nullptr) override;
++        bool use(graphics_driver *driver) override;
++        std::optional<int> get_uniform_location(const std::string &name) override;
++        std::optional<int> get_attrib_location(const std::string &name) override;
++    };
++
++    class soft_input_descriptors : public input_descriptors {
++    public:
++        ~soft_input_descriptors() override = default;
++        bool modify(drivers::graphics_driver *drv, input_descriptor *descs, const int count) override;
++    };
++}
+diff --git a/src/emu/drivers/include/drivers/graphics/common.h b/src/emu/drivers/include/drivers/graphics/common.h
+index 042e3f6b7..58ef5a38a 100644
+--- a/src/emu/drivers/include/drivers/graphics/common.h
++++ b/src/emu/drivers/include/drivers/graphics/common.h
+@@ -26,7 +26,8 @@ namespace eka2l1::drivers {
+ 
+     enum class graphic_api {
+         opengl,
+-        vulkan
++        vulkan,
++        software
+     };
+ 
+     class graphics_object {
+diff --git a/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp b/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
+new file mode 100755
+index 000000000..a5058b43e
+--- /dev/null
++++ b/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
+@@ -0,0 +1,1022 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <drivers/graphics/backend/soft/graphics_soft.h>
++#include <drivers/itc.h>
++
++#include <common/algorithm.h>
++#include <common/log.h>
++#include <common/region.h>
++
++#include <cmath>
++#include <cstring>
++
++namespace eka2l1::drivers {
++    // The GL driver's pen patterns: 16 bits along the line, one per pixel of distance from its start.
++    static std::uint16_t soft_pen_pattern(const pen_style style) {
++        switch (style) {
++        case pen_style_solid:
++            return 0xFFFF;
++        case pen_style_dotted:
++            return 0x5555;
++        case pen_style_dashed:
++            return 0xF0F0;
++        case pen_style_dashed_dot:
++            return 0xF4F4;
++        case pen_style_dashed_dot_dot:
++            return 0xF5F5;
++        case pen_style_none:
++        default:
++            return 0;
++        }
++    }
++
++    soft_graphics_driver::soft_graphics_driver()
++        : shared_graphics_driver(graphic_api::software)
++        , should_stop_(false)
++        , draw_fb_(nullptr)
++        , read_fb_(nullptr)
++        , scissor_enabled_(false)
++        , region_enabled_(false)
++        , blend_enabled_(false)
++        , rgb_equation_(blend_equation::add)
++        , a_equation_(blend_equation::add)
++        , rgb_src_factor_(blend_factor::one)
++        , rgb_dst_factor_(blend_factor::zero)
++        , a_src_factor_(blend_factor::one)
++        , a_dst_factor_(blend_factor::zero)
++        , blend_colour_{ 0, 0, 0, 0 }
++        , color_mask_(0xF)
++        , pen_style_(pen_style_none)
++        , point_size_(1)
++        , has_backup_(false)
++        , upscale_shader_("Default") {
++        list_queue_.max_pending_count_ = 128;
++        swapchain_ = std::make_unique<soft_texture>();
++    }
++
++    soft_graphics_driver::~soft_graphics_driver() {
++    }
++
++    // Targets and framebuffers ----------------------------------------------------------------------------------------------
++
++    void soft_graphics_driver::ensure_swapchain() {
++        if ((swapchain_->width() != swapchain_size.x) || (swapchain_->height() != swapchain_size.y)) {
++            swapchain_->reset_storage(swapchain_size);
++        }
++    }
++
++    soft_texture *soft_graphics_driver::draw_target() {
++        if (draw_fb_) {
++            return draw_fb_->draw_texture();
++        }
++
++        ensure_swapchain();
++        return swapchain_.get();
++    }
++
++    void soft_graphics_driver::on_framebuffer_bound(soft_framebuffer *fb, const framebuffer_bind_type type) {
++        if (type & framebuffer_bind_draw) {
++            draw_fb_ = fb;
++        }
++
++        if (type & framebuffer_bind_read) {
++            read_fb_ = fb;
++        }
++    }
++
++    void soft_graphics_driver::on_framebuffer_unbound(soft_framebuffer *fb) {
++        // As glBindFramebuffer(0) after a bitmap's own commands: back to the swapchain, unless something else was
++        // bound in between (the shared code rebinds the bitmap it means to draw to right after).
++        if (draw_fb_ == fb) {
++            draw_fb_ = nullptr;
++        }
++
++        if (read_fb_ == fb) {
++            read_fb_ = nullptr;
++        }
++    }
++
++    void soft_graphics_driver::on_framebuffer_destroyed(soft_framebuffer *fb) {
++        on_framebuffer_unbound(fb);
++        if (has_backup_ && (backup_.draw_fb == fb)) {
++            backup_.draw_fb = nullptr;
++        }
++    }
++
++    void soft_graphics_driver::bind_swapchain_framebuf() {
++        draw_fb_ = nullptr;
++        read_fb_ = nullptr;
++        ensure_swapchain();
++    }
++
++    void soft_graphics_driver::set_viewport(const eka2l1::rect &viewport) {
++        viewport_ = viewport;
++        viewport_.size.x = common::abs(viewport_.size.x);
++        viewport_.size.y = common::abs(viewport_.size.y);
++    }
++
++    void soft_graphics_driver::update_surface(void *new_surface) {
++    }
++
++    void soft_graphics_driver::update_surface_size(const eka2l1::vec2 &size) {
++        // The frontend sets the swapchain size in its command lists; the surface has no size of its own.
++    }
++
++    // Pixels -----------------------------------------------------------------------------------------------------------------
++
++    bool soft_graphics_driver::pixel_visible(const int x, const int y) const {
++        if (scissor_enabled_) {
++            if ((x < scissor_.top.x) || (y < scissor_.top.y) || (x >= scissor_.top.x + scissor_.size.x) || (y >= scissor_.top.y + scissor_.size.y)) {
++                return false;
++            }
++        }
++
++        if (region_enabled_) {
++            for (const auto &r : region_) {
++                if ((x >= r.top.x) && (y >= r.top.y) && (x < r.top.x + r.size.x) && (y < r.top.y + r.size.y)) {
++                    return true;
++                }
++            }
++
++            return false;
++        }
++
++        return true;
++    }
++
++    std::uint32_t soft_graphics_driver::blend_factor_value(const blend_factor factor, const int channel, const std::uint32_t source,
++        const std::uint32_t dest) const {
++        const std::uint32_t sa = soft_alpha(source);
++        const std::uint32_t da = soft_alpha(dest);
++        const std::uint32_t sc = (source >> (channel * 8)) & 0xFF;
++        const std::uint32_t dc = (dest >> (channel * 8)) & 0xFF;
++
++        switch (factor) {
++        case blend_factor::one:
++            return 255;
++        case blend_factor::zero:
++            return 0;
++        case blend_factor::frag_out_alpha:
++            return sa;
++        case blend_factor::one_minus_frag_out_alpha:
++            return 255 - sa;
++        case blend_factor::current_alpha:
++            return da;
++        case blend_factor::one_minus_current_alpha:
++            return 255 - da;
++        case blend_factor::frag_out_color:
++            return sc;
++        case blend_factor::one_minus_frag_out_color:
++            return 255 - sc;
++        case blend_factor::current_color:
++            return dc;
++        case blend_factor::one_minus_current_color:
++            return 255 - dc;
++        case blend_factor::frag_out_alpha_saturate:
++            return (channel == 3) ? 255 : common::min(sa, 255 - da);
++        case blend_factor::constant_colour:
++            return blend_colour_[channel];
++        case blend_factor::one_minus_constant_colour:
++            return 255 - blend_colour_[channel];
++        case blend_factor::constant_alpha:
++            return blend_colour_[3];
++        case blend_factor::one_minus_constant_alpha:
++            return 255 - blend_colour_[3];
++        default:
++            return 255;
++        }
++    }
++
++    static inline std::uint32_t soft_apply_equation(const blend_equation eq, const std::int32_t s, const std::int32_t d) {
++        std::int32_t result = 0;
++        switch (eq) {
++        case blend_equation::sub:
++            result = s - d;
++            break;
++        case blend_equation::isub:
++            result = d - s;
++            break;
++        case blend_equation::add:
++        default:
++            result = s + d;
++            break;
++        }
++
++        return static_cast<std::uint32_t>(common::clamp<std::int32_t>(0, 255, result));
++    }
++
++    std::uint32_t soft_graphics_driver::blend_pixel(const std::uint32_t source, const std::uint32_t dest) const {
++        std::uint32_t result = 0;
++        for (int channel = 0; channel < 4; channel++) {
++            const blend_factor src_factor = (channel == 3) ? a_src_factor_ : rgb_src_factor_;
++            const blend_factor dst_factor = (channel == 3) ? a_dst_factor_ : rgb_dst_factor_;
++            const blend_equation eq = (channel == 3) ? a_equation_ : rgb_equation_;
++
++            const std::uint32_t sc = (source >> (channel * 8)) & 0xFF;
++            const std::uint32_t dc = (dest >> (channel * 8)) & 0xFF;
++            const std::int32_t s = static_cast<std::int32_t>((sc * blend_factor_value(src_factor, channel, source, dest) + 127) / 255);
++            const std::int32_t d = static_cast<std::int32_t>((dc * blend_factor_value(dst_factor, channel, source, dest) + 127) / 255);
++
++            result |= soft_apply_equation(eq, s, d) << (channel * 8);
++        }
++
++        return result;
++    }
++
++    void soft_graphics_driver::write_pixel(soft_texture *target, const int x, const int y, const std::uint32_t source) {
++        if ((x < 0) || (y < 0) || (x >= target->width()) || (y >= target->height()) || !pixel_visible(x, y)) {
++            return;
++        }
++
++        std::uint32_t *dest = target->pixels() + static_cast<std::size_t>(y) * target->width() + x;
++        std::uint32_t value = blend_enabled_ ? blend_pixel(source, *dest) : source;
++
++        if (color_mask_ != 0xF) {
++            std::uint32_t mask = 0;
++            for (int channel = 0; channel < 4; channel++) {
++                if (color_mask_ & (1 << channel)) {
++                    mask |= 0xFFu << (channel * 8);
++                }
++            }
++
++            value = (value & mask) | (*dest & ~mask);
++        }
++
++        *dest = value;
++    }
++
++    // Commands -----------------------------------------------------------------------------------------------------------------
++
++    void soft_graphics_driver::clear(command &cmd) {
++        float params[6];
++        const std::uint8_t clear_bits = static_cast<std::uint8_t>(cmd.data_[3]);
++
++        unpack_to_two_floats(cmd.data_[0], params[0], params[1]);
++        unpack_to_two_floats(cmd.data_[1], params[2], params[3]);
++        unpack_to_two_floats(cmd.data_[2], params[4], params[5]);
++
++        if (!(clear_bits & draw_buffer_bit_color_buffer)) {
++            // Depth and stencil clears: nothing to clear here.
++            return;
++        }
++
++        soft_texture *target = draw_target();
++        if (!target || !target->has_pixels()) {
++            return;
++        }
++
++        const std::uint32_t color = soft_pack(static_cast<std::uint32_t>(common::clamp(0.0f, 1.0f, params[0]) * 255.0f + 0.5f),
++            static_cast<std::uint32_t>(common::clamp(0.0f, 1.0f, params[1]) * 255.0f + 0.5f),
++            static_cast<std::uint32_t>(common::clamp(0.0f, 1.0f, params[2]) * 255.0f + 0.5f),
++            static_cast<std::uint32_t>(common::clamp(0.0f, 1.0f, params[3]) * 255.0f + 0.5f));
++
++        // glClear honours the scissor and the colour mask, not the viewport, the blend or the stencil.
++        const bool region_was = region_enabled_;
++        const bool blend_was = blend_enabled_;
++        region_enabled_ = false;
++        blend_enabled_ = false;
++
++        if (!scissor_enabled_ && (color_mask_ == 0xF)) {
++            std::fill(target->pixels(), target->pixels() + static_cast<std::size_t>(target->width()) * target->height(), color);
++        } else {
++            for (int y = 0; y < target->height(); y++) {
++                for (int x = 0; x < target->width(); x++) {
++                    write_pixel(target, x, y, color);
++                }
++            }
++        }
++
++        region_enabled_ = region_was;
++        blend_enabled_ = blend_was;
++    }
++
++    void soft_graphics_driver::fill_rectangle(const eka2l1::rect &rect_in_viewport) {
++        soft_texture *target = draw_target();
++        if (!target || !target->has_pixels()) {
++            return;
++        }
++
++        const std::uint32_t color = soft_pack(static_cast<std::uint32_t>(common::clamp(0.0f, 255.0f, brush_color[0]) + 0.5f),
++            static_cast<std::uint32_t>(common::clamp(0.0f, 255.0f, brush_color[1]) + 0.5f),
++            static_cast<std::uint32_t>(common::clamp(0.0f, 255.0f, brush_color[2]) + 0.5f),
++            static_cast<std::uint32_t>(common::clamp(0.0f, 255.0f, brush_color[3]) + 0.5f));
++
++        const int x0 = common::max(viewport_.top.x + rect_in_viewport.top.x, viewport_.top.x);
++        const int y0 = common::max(viewport_.top.y + rect_in_viewport.top.y, viewport_.top.y);
++        const int x1 = common::min(viewport_.top.x + rect_in_viewport.top.x + rect_in_viewport.size.x, viewport_.top.x + viewport_.size.x);
++        const int y1 = common::min(viewport_.top.y + rect_in_viewport.top.y + rect_in_viewport.size.y, viewport_.top.y + viewport_.size.y);
++
++        for (int y = y0; y < y1; y++) {
++            for (int x = x0; x < x1; x++) {
++                write_pixel(target, x, y, color);
++            }
++        }
++    }
++
++    void soft_graphics_driver::draw_rectangle(command &cmd) {
++        eka2l1::rect brush_rect;
++        unpack_u64_to_2u32(cmd.data_[0], brush_rect.top.x, brush_rect.top.y);
++        unpack_u64_to_2u32(cmd.data_[1], brush_rect.size.x, brush_rect.size.y);
++
++        if (brush_rect.size.x == 0) {
++            brush_rect.size.x = current_fb_width;
++        }
++
++        if (brush_rect.size.y == 0) {
++            brush_rect.size.y = current_fb_height;
++        }
++
++        fill_rectangle(brush_rect);
++    }
++
++    void soft_graphics_driver::draw_bitmap(command &cmd) {
++        const drivers::handle to_draw = static_cast<drivers::handle>(cmd.data_[0]);
++        const std::uint32_t flags = static_cast<std::uint32_t>(cmd.data_[7] >> 32);
++
++        bitmap *bmp = get_bitmap(to_draw);
++        soft_texture *source = nullptr;
++
++        if (!bmp) {
++            source = reinterpret_cast<soft_texture *>(get_graphics_object(to_draw));
++            if (!source) {
++                LOG_ERROR(DRIVER_GRAPHICS, "Invalid bitmap handle to draw");
++                return;
++            }
++        } else {
++            source = reinterpret_cast<soft_texture *>(bmp->tex.get());
++        }
++
++        const drivers::handle mask_handle = static_cast<drivers::handle>(cmd.data_[1]);
++        soft_texture *mask = nullptr;
++
++        if (mask_handle) {
++            bitmap *mask_bmp = get_bitmap(mask_handle);
++            if (!mask_bmp) {
++                mask = reinterpret_cast<soft_texture *>(get_graphics_object(mask_handle));
++                if (!mask) {
++                    LOG_ERROR(DRIVER_GRAPHICS, "Mask handle was provided but invalid!");
++                    return;
++                }
++            } else {
++                mask = reinterpret_cast<soft_texture *>(mask_bmp->tex.get());
++            }
++        }
++
++        eka2l1::rect dest_rect;
++        eka2l1::rect source_rect;
++        eka2l1::vec2 origin(0, 0);
++
++        unpack_u64_to_2u32(cmd.data_[2], dest_rect.top.x, dest_rect.top.y);
++        unpack_u64_to_2u32(cmd.data_[3], dest_rect.size.x, dest_rect.size.y);
++        unpack_u64_to_2u32(cmd.data_[4], source_rect.top.x, source_rect.top.y);
++        unpack_u64_to_2u32(cmd.data_[5], source_rect.size.x, source_rect.size.y);
++        unpack_u64_to_2u32(cmd.data_[6], origin.x, origin.y);
++
++        const std::uint32_t rot_f32 = static_cast<std::uint32_t>(cmd.data_[7]);
++        float rotation = 0.0f;
++        std::memcpy(&rotation, &rot_f32, sizeof(float));
++
++        if (source_rect.size.x == 0) {
++            source_rect.size.x = source->width();
++        }
++
++        if (source_rect.size.y == 0) {
++            source_rect.size.y = source->height();
++        }
++
++        if (dest_rect.size.x == 0) {
++            dest_rect.size.x = source_rect.size.x;
++        }
++
++        if (dest_rect.size.y == 0) {
++            dest_rect.size.y = source_rect.size.y;
++        }
++
++        soft_texture *target = draw_target();
++        if (!target || !target->has_pixels() || !source->has_pixels() || (dest_rect.size.x <= 0) || (dest_rect.size.y <= 0)
++            || (source_rect.size.x <= 0) || (source_rect.size.y <= 0)) {
++            return;
++        }
++
++        // The sprite shaders: colour = texel * brush / 255 (brush white unless asked for); with a mask, alpha comes
++        // from the mask's red channel (inverted on request; flat blending turns it into 0 or 255).
++        std::uint32_t modulate = soft_pack(255, 255, 255, 255);
++        if (flags & bitmap_draw_flag_use_brush) {
++            modulate = soft_pack(static_cast<std::uint32_t>(common::clamp(0.0f, 255.0f, brush_color[0]) + 0.5f),
++                static_cast<std::uint32_t>(common::clamp(0.0f, 255.0f, brush_color[1]) + 0.5f),
++                static_cast<std::uint32_t>(common::clamp(0.0f, 255.0f, brush_color[2]) + 0.5f),
++                static_cast<std::uint32_t>(common::clamp(0.0f, 255.0f, brush_color[3]) + 0.5f));
++        }
++
++        const bool invert_mask = flags & bitmap_draw_flag_invert_mask;
++        const bool flat_mask = flags & bitmap_draw_flag_flat_blending;
++        const bool modulated = (modulate != soft_pack(255, 255, 255, 255));
++
++        // The mask is sampled at the same normalized coordinates as the source, whatever its own size.
++        const float mask_scale_x = mask ? static_cast<float>(mask->width()) / static_cast<float>(source->width()) : 1.0f;
++        const float mask_scale_y = mask ? static_cast<float>(mask->height()) / static_cast<float>(source->height()) : 1.0f;
++
++        auto shade = [&](const float sx, const float sy) -> std::uint32_t {
++            std::uint32_t texel = source->fetch(static_cast<int>(sx), static_cast<int>(sy));
++
++            if (modulated) {
++                texel = soft_pack((soft_red(texel) * soft_red(modulate) + 127) / 255, (soft_green(texel) * soft_green(modulate) + 127) / 255,
++                    (soft_blue(texel) * soft_blue(modulate) + 127) / 255, (soft_alpha(texel) * soft_alpha(modulate) + 127) / 255);
++            }
++
++            if (mask) {
++                std::uint32_t coverage = soft_red(mask->fetch(static_cast<int>(sx * mask_scale_x), static_cast<int>(sy * mask_scale_y)));
++                if (invert_mask) {
++                    coverage = 255 - coverage;
++                }
++
++                if (flat_mask) {
++                    coverage = (coverage > 0) ? 255 : 0;
++                }
++
++                texel = (texel & 0x00FFFFFF) | (coverage << 24);
++            }
++
++            return texel;
++        };
++
++        const float sx_step = static_cast<float>(source_rect.size.x) / static_cast<float>(dest_rect.size.x);
++        const float sy_step = static_cast<float>(source_rect.size.y) / static_cast<float>(dest_rect.size.y);
++
++        // Fast path: no rotation. Nearest sampling at the centre of each destination pixel.
++        const float normalized_rotation = std::fmod(std::fabs(rotation), 360.0f);
++        if (normalized_rotation < 0.01f) {
++            for (int y = 0; y < dest_rect.size.y; y++) {
++                const int ty = viewport_.top.y + dest_rect.top.y + y;
++                if ((ty < viewport_.top.y) || (ty >= viewport_.top.y + viewport_.size.y)) {
++                    continue;
++                }
++
++                const float sy = source_rect.top.y + (static_cast<float>(y) + 0.5f) * sy_step;
++                for (int x = 0; x < dest_rect.size.x; x++) {
++                    const int tx = viewport_.top.x + dest_rect.top.x + x;
++                    if ((tx < viewport_.top.x) || (tx >= viewport_.top.x + viewport_.size.x)) {
++                        continue;
++                    }
++
++                    const float sx = source_rect.top.x + (static_cast<float>(x) + 0.5f) * sx_step;
++                    write_pixel(target, tx, ty, shade(sx, sy));
++                }
++            }
++
++            return;
++        }
++
++        // General path: the GL driver's model matrix is T(dest.top) T(origin) R(rotation) T(-origin) S(dest.size) on
++        // the unit square. Walk the bounding box of the rotated rectangle and map each pixel back into the unit
++        // square (then into the source rectangle); pixels mapping outside are not part of the sprite.
++        const float radians = rotation * 3.14159265358979323846f / 180.0f;
++        const float cos_r = std::cos(radians);
++        const float sin_r = std::sin(radians);
++
++        const float px = static_cast<float>(dest_rect.top.x + origin.x);
++        const float py = static_cast<float>(dest_rect.top.y + origin.y);
++
++        auto forward = [&](const float u, const float v, float &out_x, float &out_y) {
++            const float lx = u * dest_rect.size.x - origin.x;
++            const float ly = v * dest_rect.size.y - origin.y;
++            out_x = px + lx * cos_r - ly * sin_r;
++            out_y = py + lx * sin_r + ly * cos_r;
++        };
++
++        float corners_x[4];
++        float corners_y[4];
++        forward(0.0f, 0.0f, corners_x[0], corners_y[0]);
++        forward(1.0f, 0.0f, corners_x[1], corners_y[1]);
++        forward(0.0f, 1.0f, corners_x[2], corners_y[2]);
++        forward(1.0f, 1.0f, corners_x[3], corners_y[3]);
++
++        const int bx0 = static_cast<int>(std::floor(common::min(common::min(corners_x[0], corners_x[1]), common::min(corners_x[2], corners_x[3]))));
++        const int by0 = static_cast<int>(std::floor(common::min(common::min(corners_y[0], corners_y[1]), common::min(corners_y[2], corners_y[3]))));
++        const int bx1 = static_cast<int>(std::ceil(common::max(common::max(corners_x[0], corners_x[1]), common::max(corners_x[2], corners_x[3]))));
++        const int by1 = static_cast<int>(std::ceil(common::max(common::max(corners_y[0], corners_y[1]), common::max(corners_y[2], corners_y[3]))));
++
++        for (int y = by0; y < by1; y++) {
++            const int ty = viewport_.top.y + y;
++            if ((ty < viewport_.top.y) || (ty >= viewport_.top.y + viewport_.size.y)) {
++                continue;
++            }
++
++            for (int x = bx0; x < bx1; x++) {
++                const int tx = viewport_.top.x + x;
++                if ((tx < viewport_.top.x) || (tx >= viewport_.top.x + viewport_.size.x)) {
++                    continue;
++                }
++
++                // Inverse: rotate the pixel centre back around the pivot, then into unit coordinates.
++                const float dx = (static_cast<float>(x) + 0.5f) - px;
++                const float dy = (static_cast<float>(y) + 0.5f) - py;
++                const float lx = dx * cos_r + dy * sin_r + origin.x;
++                const float ly = -dx * sin_r + dy * cos_r + origin.y;
++                const float u = lx / static_cast<float>(dest_rect.size.x);
++                const float v = ly / static_cast<float>(dest_rect.size.y);
++
++                if ((u < 0.0f) || (u >= 1.0f) || (v < 0.0f) || (v >= 1.0f)) {
++                    continue;
++                }
++
++                write_pixel(target, tx, ty, shade(source_rect.top.x + u * source_rect.size.x, source_rect.top.y + v * source_rect.size.y));
++            }
++        }
++    }
++
++    void soft_graphics_driver::draw_line_pixels(soft_texture *target, const eka2l1::point &start, const eka2l1::point &end, int &pattern_pos) {
++        const std::uint16_t pattern = soft_pen_pattern(pen_style_);
++        const std::uint32_t color = soft_pack(static_cast<std::uint32_t>(common::clamp(0.0f, 255.0f, brush_color[0]) + 0.5f),
++            static_cast<std::uint32_t>(common::clamp(0.0f, 255.0f, brush_color[1]) + 0.5f),
++            static_cast<std::uint32_t>(common::clamp(0.0f, 255.0f, brush_color[2]) + 0.5f),
++            static_cast<std::uint32_t>(common::clamp(0.0f, 255.0f, brush_color[3]) + 0.5f));
++
++        // Bresenham from start to end, the end pixel left out as GL's diamond-exit rule leaves it.
++        int x = start.x;
++        int y = start.y;
++        const int dx = common::abs(end.x - start.x);
++        const int dy = -common::abs(end.y - start.y);
++        const int sx = (start.x < end.x) ? 1 : -1;
++        const int sy = (start.y < end.y) ? 1 : -1;
++        int err = dx + dy;
++
++        while (!((x == end.x) && (y == end.y))) {
++            if (pattern & (1 << (pattern_pos & 15))) {
++                const int tx = viewport_.top.x + x;
++                const int ty = viewport_.top.y + y;
++                if ((tx >= viewport_.top.x) && (ty >= viewport_.top.y) && (tx < viewport_.top.x + viewport_.size.x)
++                    && (ty < viewport_.top.y + viewport_.size.y)) {
++                    write_pixel(target, tx, ty, color);
++                }
++            }
++
++            pattern_pos++;
++
++            const int e2 = 2 * err;
++            if (e2 >= dy) {
++                err += dy;
++                x += sx;
++            }
++
++            if (e2 <= dx) {
++                err += dx;
++                y += sy;
++            }
++        }
++    }
++
++    void soft_graphics_driver::draw_line(command &cmd) {
++        if (pen_style_ == pen_style_none) {
++            return;
++        }
++
++        eka2l1::point start;
++        eka2l1::point end;
++        unpack_u64_to_2u32(cmd.data_[0], start.x, start.y);
++        unpack_u64_to_2u32(cmd.data_[1], end.x, end.y);
++
++        soft_texture *target = draw_target();
++        if (!target || !target->has_pixels()) {
++            return;
++        }
++
++        int pattern_pos = 0;
++        draw_line_pixels(target, start, end, pattern_pos);
++    }
++
++    void soft_graphics_driver::draw_polygon(command &cmd) {
++        const std::size_t point_count = static_cast<std::size_t>(cmd.data_[0]);
++        eka2l1::point *point_list = reinterpret_cast<eka2l1::point *>(cmd.data_[1]);
++
++        if ((pen_style_ != pen_style_none) && point_list && (point_count >= 2)) {
++            soft_texture *target = draw_target();
++            if (target && target->has_pixels()) {
++                int pattern_pos = 0;
++                for (std::size_t i = 0; i + 1 < point_count; i++) {
++                    draw_line_pixels(target, point_list[i], point_list[i + 1], pattern_pos);
++                }
++            }
++        }
++
++        delete[] point_list;
++    }
++
++    void soft_graphics_driver::clip_rect(command &cmd) {
++        eka2l1::rect rect;
++        unpack_u64_to_2u32(cmd.data_[0], rect.top.x, rect.top.y);
++        unpack_u64_to_2u32(cmd.data_[1], rect.size.x, rect.size.y);
++
++        // The GL driver flips the height's sign for bitmap targets to undo its projection; here rows are top-down
++        // everywhere, so the rectangle is taken as given.
++        rect.size.x = common::abs(rect.size.x);
++        rect.size.y = common::abs(rect.size.y);
++        scissor_ = rect;
++    }
++
++    void soft_graphics_driver::clip_region(command &cmd) {
++        eka2l1::rect *rects = reinterpret_cast<eka2l1::rect *>(cmd.data_[1]);
++        const std::size_t count = static_cast<std::size_t>(cmd.data_[0]);
++
++        float scale = 1.0f;
++        float unused = 0.0f;
++        unpack_to_two_floats(cmd.data_[2], scale, unused);
++
++        region_.clear();
++        if (rects) {
++            for (std::size_t i = 0; i < count; i++) {
++                eka2l1::rect r = rects[i];
++                if (r.valid()) {
++                    scale_rectangle(r, scale);
++                    region_.push_back(r);
++                }
++            }
++        }
++
++        delete[] rects;
++
++        if (region_.empty()) {
++            scissor_enabled_ = false;
++            region_enabled_ = false;
++            return;
++        }
++
++        if (region_.size() == 1) {
++            scissor_ = region_[0];
++            scissor_enabled_ = true;
++            region_enabled_ = false;
++            return;
++        }
++
++        // Several rectangles: the GL driver marks them in the stencil buffer; here they are tested directly.
++        scissor_enabled_ = false;
++        region_enabled_ = true;
++    }
++
++    void soft_graphics_driver::set_viewport(command &cmd) {
++        eka2l1::rect viewport;
++        unpack_u64_to_2u32(cmd.data_[0], viewport.top.x, viewport.top.y);
++        unpack_u64_to_2u32(cmd.data_[1], viewport.size.x, viewport.size.y);
++        set_viewport(viewport);
++    }
++
++    void soft_graphics_driver::set_feature(command &cmd) {
++        drivers::graphics_feature feature;
++        bool enable = true;
++        unpack_u64_to_2u32(cmd.data_[0], feature, enable);
++
++        switch (feature) {
++        case graphics_feature::blend:
++            blend_enabled_ = enable;
++            break;
++
++        case graphics_feature::clipping:
++            scissor_enabled_ = enable;
++            break;
++
++        case graphics_feature::stencil_test:
++            // The stencil test is what gates the multi-rectangle clip region in the GL driver.
++            region_enabled_ = enable && !region_.empty();
++            break;
++
++        default:
++            break;
++        }
++    }
++
++    void soft_graphics_driver::blend_formula(command &cmd) {
++        unpack_u64_to_2u32(cmd.data_[0], rgb_equation_, a_equation_);
++        unpack_u64_to_2u32(cmd.data_[1], rgb_src_factor_, rgb_dst_factor_);
++        unpack_u64_to_2u32(cmd.data_[2], a_src_factor_, a_dst_factor_);
++    }
++
++    void soft_graphics_driver::set_blend_colour(command &cmd) {
++        float colour[4];
++        unpack_to_two_floats(cmd.data_[0], colour[0], colour[1]);
++        unpack_to_two_floats(cmd.data_[1], colour[2], colour[3]);
++
++        for (int i = 0; i < 4; i++) {
++            blend_colour_[i] = static_cast<std::uint32_t>(common::clamp(0.0f, 1.0f, colour[i]) * 255.0f + 0.5f);
++        }
++    }
++
++    void soft_graphics_driver::set_color_mask(command &cmd) {
++        color_mask_ = static_cast<std::uint8_t>(cmd.data_[0]) & 0xF;
++    }
++
++    void soft_graphics_driver::set_pen_style(command &cmd) {
++        pen_style_ = static_cast<pen_style>(cmd.data_[0]);
++    }
++
++    void soft_graphics_driver::set_point_size(command &cmd) {
++        point_size_ = static_cast<std::uint8_t>(cmd.data_[0]);
++    }
++
++    void soft_graphics_driver::display(command &cmd) {
++        ensure_swapchain();
++
++        if (present_cb_ && swapchain_->has_pixels()) {
++            present_cb_(swapchain_->pixels(), swapchain_->width(), swapchain_->height());
++        }
++
++        if (disp_hook_) {
++            disp_hook_();
++        }
++
++        finish(cmd.status_, 0);
++    }
++
++    void soft_graphics_driver::read_framebuffer(command &cmd) {
++        const drivers::handle h = cmd.data_[0];
++        soft_texture *source = nullptr;
++        bool flip_rows = false;
++
++        if (h == 0) {
++            // The default framebuffer: GL reads it bottom-up, and callers undo that.
++            source = swapchain_.get();
++            flip_rows = true;
++        } else {
++            soft_framebuffer *fb = reinterpret_cast<soft_framebuffer *>(get_graphics_object(h));
++            if (!fb) {
++                finish(cmd.status_, -1);
++                return;
++            }
++
++            source = fb->read_texture();
++        }
++
++        const texture_format format = static_cast<texture_format>(static_cast<std::uint32_t>(cmd.data_[1]));
++        const texture_data_type type = static_cast<texture_data_type>(static_cast<std::uint32_t>(cmd.data_[1] >> 32));
++
++        std::int32_t x, y, width, height;
++        unpack_u64_to_2u32(cmd.data_[2], x, y);
++        unpack_u64_to_2u32(cmd.data_[3], width, height);
++
++        // GL's y is from the bottom of a default framebuffer.
++        if (flip_rows && source) {
++            y = source->height() - (y + height);
++        }
++
++        soft_read_pixels(source, format, type, eka2l1::point(x, y), eka2l1::object_size(width, height),
++            reinterpret_cast<std::uint8_t *>(cmd.data_[4]), flip_rows);
++
++        finish(cmd.status_, 0);
++    }
++
++    void soft_graphics_driver::save_state() {
++        backup_.viewport = viewport_;
++        backup_.scissor = scissor_;
++        backup_.scissor_enabled = scissor_enabled_;
++        backup_.region = region_;
++        backup_.region_enabled = region_enabled_;
++        backup_.blend_enabled = blend_enabled_;
++        backup_.rgb_equation = rgb_equation_;
++        backup_.a_equation = a_equation_;
++        backup_.rgb_src_factor = rgb_src_factor_;
++        backup_.rgb_dst_factor = rgb_dst_factor_;
++        backup_.a_src_factor = a_src_factor_;
++        backup_.a_dst_factor = a_dst_factor_;
++        backup_.color_mask = color_mask_;
++        backup_.draw_fb = draw_fb_;
++        backup_.binding = binding;
++        backup_.fb_width = current_fb_width;
++        backup_.fb_height = current_fb_height;
++        has_backup_ = true;
++    }
++
++    void soft_graphics_driver::load_state() {
++        if (!has_backup_) {
++            return;
++        }
++
++        viewport_ = backup_.viewport;
++        scissor_ = backup_.scissor;
++        scissor_enabled_ = backup_.scissor_enabled;
++        region_ = backup_.region;
++        region_enabled_ = backup_.region_enabled;
++        blend_enabled_ = backup_.blend_enabled;
++        rgb_equation_ = backup_.rgb_equation;
++        a_equation_ = backup_.a_equation;
++        rgb_src_factor_ = backup_.rgb_src_factor;
++        rgb_dst_factor_ = backup_.rgb_dst_factor;
++        a_src_factor_ = backup_.a_src_factor;
++        a_dst_factor_ = backup_.a_dst_factor;
++        color_mask_ = backup_.color_mask;
++        draw_fb_ = backup_.draw_fb;
++        binding = backup_.binding;
++        current_fb_width = backup_.fb_width;
++        current_fb_height = backup_.fb_height;
++    }
++
++    void soft_graphics_driver::dispatch(command &cmd) {
++        switch (cmd.opcode_) {
++        case graphics_driver_draw_bitmap:
++            draw_bitmap(cmd);
++            break;
++
++        case graphics_driver_clip_rect:
++        case graphics_driver_clip_bitmap_rect:
++            clip_rect(cmd);
++            break;
++
++        case graphics_driver_clip_region:
++            clip_region(cmd);
++            break;
++
++        case graphics_driver_backup_state:
++            save_state();
++            break;
++
++        case graphics_driver_restore_state:
++            load_state();
++            break;
++
++        case graphics_driver_blend_formula:
++            blend_formula(cmd);
++            break;
++
++        case graphics_driver_set_blend_colour:
++            set_blend_colour(cmd);
++            break;
++
++        case graphics_driver_set_feature:
++            set_feature(cmd);
++            break;
++
++        case graphics_driver_clear:
++            clear(cmd);
++            break;
++
++        case graphics_driver_set_viewport:
++        case graphics_driver_set_bitmap_viewport:
++            set_viewport(cmd);
++            break;
++
++        case graphics_driver_display:
++            display(cmd);
++            break;
++
++        case graphics_driver_draw_rectangle:
++            draw_rectangle(cmd);
++            break;
++
++        case graphics_driver_draw_line:
++            draw_line(cmd);
++            break;
++
++        case graphics_driver_draw_polygon:
++            draw_polygon(cmd);
++            break;
++
++        case graphics_driver_set_point_size:
++            set_point_size(cmd);
++            break;
++
++        case graphics_driver_set_pen_style:
++            set_pen_style(cmd);
++            break;
++
++        case graphics_driver_set_color_mask:
++            set_color_mask(cmd);
++            break;
++
++        case graphics_driver_read_framebuffer:
++            read_framebuffer(cmd);
++            break;
++
++        case graphics_driver_set_swapchain_size:
++            shared_graphics_driver::dispatch(cmd);
++            ensure_swapchain();
++            break;
++
++        // The 3D emulation's state and draws: accepted, nothing drawn. Objects they refer to are still created by
++        // the shared code, so handles stay valid.
++        case graphics_driver_depth_pass_condition:
++        case graphics_driver_depth_set_mask:
++        case graphics_driver_stencil_pass_condition:
++        case graphics_driver_stencil_set_action:
++        case graphics_driver_stencil_set_mask:
++        case graphics_driver_set_front_face_rule:
++        case graphics_driver_cull_face:
++        case graphics_driver_set_uniform:
++        case graphics_driver_set_texture_for_shader:
++        case graphics_driver_bind_vertex_buffers:
++        case graphics_driver_bind_index_buffer:
++        case graphics_driver_bind_input_descriptor:
++        case graphics_driver_set_depth_func:
++        case graphics_driver_set_line_width:
++        case graphics_driver_set_depth_bias:
++        case graphics_driver_set_depth_range:
++        case graphics_driver_set_texture_anisotrophy:
++        case graphics_driver_bind_framebuffer:
++        case graphics_driver_draw_array:
++        case graphics_driver_draw_indexed:
++        case graphics_driver_copy_framebuffer_to_texture:
++        case graphics_driver_set_state: {
++            if ((cmd.opcode_ < unimplemented_logged_.size()) && !unimplemented_logged_.test(cmd.opcode_)) {
++                unimplemented_logged_.set(cmd.opcode_);
++                LOG_WARN(DRIVER_GRAPHICS, "Software driver: 3D command {} is not drawn (first occurrence)", cmd.opcode_);
++            }
++
++            if (cmd.status_) {
++                finish(cmd.status_, 0);
++            }
++            break;
++        }
++
++        default:
++            shared_graphics_driver::dispatch(cmd);
++            break;
++        }
++    }
++
++    // Thread and queue -----------------------------------------------------------------------------------------------------
++
++    void soft_graphics_driver::submit_command_list(command_list &list) {
++        if ((list.size_ == 0) || !list.base_ || should_stop_) {
++            if (list.base_) {
++                delete[] list.base_;
++            }
++
++            return;
++        }
++
++        list_queue_.push(list);
++    }
++
++    void soft_graphics_driver::run() {
++        while (!should_stop_) {
++            std::optional<command_list> list = list_queue_.pop();
++
++            if (!list) {
++                if (!should_stop_) {
++                    LOG_ERROR(DRIVER_GRAPHICS, "Corrupted graphics command list! Emulation halt.");
++                }
++
++                break;
++            }
++
++            for (std::size_t i = 0; i < list->size_; i++) {
++                dispatch(list->base_[i]);
++            }
++
++            delete[] list->base_;
++        }
++    }
++
++    void soft_graphics_driver::abort() {
++        list_queue_.abort();
++        should_stop_ = true;
++
++        cond_.notify_all();
++    }
++
++    void soft_graphics_driver::wait_for(int *status) {
++        if (should_stop_) {
++            return;
++        }
++
++        driver::wait_for(status);
++    }
++
++    void soft_graphics_driver::set_upscale_shader(const std::string &name) {
++        upscale_shader_ = name;
++    }
++
++    std::string soft_graphics_driver::get_active_upscale_shader() const {
++        return upscale_shader_;
++    }
++
++    bool soft_graphics_driver::support_extension(const graphics_driver_extension ext) {
++        return false;
++    }
++
++    bool soft_graphics_driver::query_extension_value(const graphics_driver_extension_query query, void *data_ptr) {
++        if (query == graphics_driver_extension_query_point_size_range) {
++            float *range = reinterpret_cast<float *>(data_ptr);
++            range[0] = 1.0f;
++            range[1] = 1.0f;
++            return true;
++        }
++
++        return false;
++    }
++}
+diff --git a/src/emu/drivers/src/graphics/backend/soft/objects_soft.cpp b/src/emu/drivers/src/graphics/backend/soft/objects_soft.cpp
+new file mode 100755
+index 000000000..1e1ab0858
+--- /dev/null
++++ b/src/emu/drivers/src/graphics/backend/soft/objects_soft.cpp
+@@ -0,0 +1,576 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <drivers/graphics/backend/soft/graphics_soft.h>
++#include <drivers/graphics/backend/soft/objects_soft.h>
++
++#include <common/algorithm.h>
++#include <common/log.h>
++
++#include <algorithm>
++#include <cstring>
++
++namespace eka2l1::drivers {
++    static bool soft_is_depth_or_stencil_format(const texture_format format) {
++        switch (format) {
++        case texture_format::depth16:
++        case texture_format::depth_component:
++        case texture_format::stencil8:
++        case texture_format::depth_stencil:
++        case texture_format::depth24_stencil8:
++            return true;
++
++        default:
++            return false;
++        }
++    }
++
++    std::size_t soft_bytes_per_pixel(const texture_format format, const texture_data_type type) {
++        switch (type) {
++        case texture_data_type::ushort_4_4_4_4:
++        case texture_data_type::ushort_5_6_5:
++        case texture_data_type::ushort_5_5_5_1:
++        case texture_data_type::ushort:
++            return 2;
++
++        case texture_data_type::uint_24_8:
++            return 4;
++
++        case texture_data_type::compressed:
++            return 0;
++
++        case texture_data_type::ubyte:
++            break;
++        }
++
++        switch (format) {
++        case texture_format::r:
++        case texture_format::r8:
++        case texture_format::stencil8:
++            return 1;
++
++        case texture_format::rg:
++        case texture_format::rg8:
++            return 2;
++
++        case texture_format::rgb:
++        case texture_format::bgr:
++            return 3;
++
++        case texture_format::rgba:
++        case texture_format::bgra:
++            return 4;
++
++        default:
++            return 0;
++        }
++    }
++
++    std::uint32_t soft_convert_pixel(const std::uint8_t *s, const texture_format format, const texture_data_type type) {
++        switch (type) {
++        case texture_data_type::ushort_5_6_5: {
++            const std::uint16_t p = static_cast<std::uint16_t>(s[0] | (s[1] << 8));
++            const std::uint32_t r5 = (p >> 11) & 0x1F, g6 = (p >> 5) & 0x3F, b5 = p & 0x1F;
++            return soft_pack((r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2), 255);
++        }
++
++        case texture_data_type::ushort_4_4_4_4: {
++            // GL's packed order: R in the top nibble, then G, B, A.
++            const std::uint16_t p = static_cast<std::uint16_t>(s[0] | (s[1] << 8));
++            const std::uint32_t r = (p >> 12) & 0xF, g = (p >> 8) & 0xF, b = (p >> 4) & 0xF, a = p & 0xF;
++            return soft_pack(r * 17, g * 17, b * 17, a * 17);
++        }
++
++        case texture_data_type::ushort_5_5_5_1: {
++            const std::uint16_t p = static_cast<std::uint16_t>(s[0] | (s[1] << 8));
++            const std::uint32_t r5 = (p >> 11) & 0x1F, g5 = (p >> 6) & 0x1F, b5 = (p >> 1) & 0x1F, a1 = p & 1;
++            return soft_pack((r5 << 3) | (r5 >> 2), (g5 << 3) | (g5 >> 2), (b5 << 3) | (b5 >> 2), a1 ? 255 : 0);
++        }
++
++        case texture_data_type::ubyte:
++            break;
++
++        default:
++            // Depth and stencil data carry no colour.
++            return 0;
++        }
++
++        switch (format) {
++        case texture_format::r:
++        case texture_format::r8:
++            return soft_pack(s[0], 0, 0, 255);
++
++        case texture_format::rg:
++        case texture_format::rg8:
++            return soft_pack(s[0], s[1], 0, 255);
++
++        case texture_format::rgb:
++            return soft_pack(s[0], s[1], s[2], 255);
++
++        case texture_format::bgr:
++            return soft_pack(s[2], s[1], s[0], 255);
++
++        case texture_format::rgba:
++            return soft_pack(s[0], s[1], s[2], s[3]);
++
++        case texture_format::bgra:
++            return soft_pack(s[2], s[1], s[0], s[3]);
++
++        default:
++            return 0;
++        }
++    }
++
++    // Texture ---------------------------------------------------------------------------------------------------------
++
++    soft_texture::soft_texture()
++        : size_(0, 0)
++        , dimensions_(2)
++        , internal_format_(texture_format::none)
++        , format_(texture_format::none)
++        , data_type_(texture_data_type::ubyte)
++        , depth_or_stencil_(false)
++        , swizzle_({ channel_swizzle::red, channel_swizzle::green, channel_swizzle::blue, channel_swizzle::alpha })
++        , min_filter_(filter_option::linear)
++        , mag_filter_(filter_option::linear)
++        , wrap_{ addressing_option::clamp_to_edge, addressing_option::clamp_to_edge, addressing_option::clamp_to_edge } {
++    }
++
++    void soft_texture::reset_storage(const vec2 &size) {
++        size_ = size;
++        if (depth_or_stencil_ || (size.x <= 0) || (size.y <= 0)) {
++            pixels_.clear();
++            pixels_.shrink_to_fit();
++            return;
++        }
++
++        pixels_.assign(static_cast<std::size_t>(size.x) * static_cast<std::size_t>(size.y), 0);
++    }
++
++    bool soft_texture::create(graphics_driver *driver, const int dim, const int miplvl, const vec3 &size, const texture_format internal_format,
++        const texture_format format, const texture_data_type data_type, void *data, const std::size_t data_size,
++        const std::size_t pixels_per_line, const std::uint32_t unpack_alignment) {
++        dimensions_ = dim;
++        internal_format_ = internal_format;
++        format_ = format;
++        data_type_ = data_type;
++        depth_or_stencil_ = soft_is_depth_or_stencil_format(internal_format);
++
++        // Only 2D textures hold pixels; the GLES emulation's cube and 3D textures keep a size and nothing else.
++        reset_storage(vec2(size.x, (dim >= 2) ? size.y : 1));
++
++        if (data && (dim <= 2)) {
++            update_data(driver, 0, vec3(0, 0, 0), vec3(size.x, (dim >= 2) ? size.y : 1, 1), pixels_per_line, format, data_type,
++                data, data_size, unpack_alignment);
++        }
++
++        return true;
++    }
++
++    void soft_texture::set_filter_minmag(const bool min, const filter_option op) {
++        if (min) {
++            min_filter_ = op;
++        } else {
++            mag_filter_ = op;
++        }
++    }
++
++    void soft_texture::set_addressing_mode(const addressing_direction dir, const addressing_option op) {
++        const int index = static_cast<int>(dir);
++        if ((index >= 0) && (index < 3)) {
++            wrap_[index] = op;
++        }
++    }
++
++    void soft_texture::set_channel_swizzle(channel_swizzles swizz) {
++        swizzle_ = swizz;
++    }
++
++    void soft_texture::generate_mips() {
++        // Nearest sampling at one level; mip levels would only matter for the GLES emulation.
++    }
++
++    void soft_texture::set_max_mip_level(const std::uint32_t max_mip) {
++    }
++
++    void soft_texture::bind(graphics_driver *driver, const int binding) {
++    }
++
++    void soft_texture::unbind(graphics_driver *driver) {
++    }
++
++    void soft_texture::update_data(graphics_driver *driver, const int mip_lvl, const vec3 &offset, const vec3 &size, const std::size_t pixels_per_line,
++        const texture_format data_format, const texture_data_type data_type, const void *data, const std::size_t data_size,
++        const std::uint32_t unpack_alignment) {
++        if ((mip_lvl != 0) || !data || depth_or_stencil_ || pixels_.empty()) {
++            return;
++        }
++
++        if (data_type == texture_data_type::compressed) {
++            static bool warned = false;
++            if (!warned) {
++                LOG_WARN(DRIVER_GRAPHICS, "Software driver: compressed texture uploads are not decoded");
++                warned = true;
++            }
++            return;
++        }
++
++        const std::size_t bytes_pp = soft_bytes_per_pixel(data_format, data_type);
++        if (bytes_pp == 0) {
++            LOG_ERROR(DRIVER_GRAPHICS, "Software driver: unsupported upload format {} type {}", static_cast<int>(data_format),
++                static_cast<int>(data_type));
++            return;
++        }
++
++        // Rows are pixels_per_line pixels long (the width when 0), padded to the unpack alignment, as GL reads them.
++        const std::size_t row_pixels = (pixels_per_line != 0) ? pixels_per_line : static_cast<std::size_t>(size.x);
++        const std::size_t align = (unpack_alignment == 0) ? 1 : unpack_alignment;
++        const std::size_t row_bytes = ((row_pixels * bytes_pp) + (align - 1)) & ~(align - 1);
++        const std::uint8_t *src = reinterpret_cast<const std::uint8_t *>(data);
++
++        const int x_begin = common::max(0, -offset.x);
++        const int y_begin = common::max(0, -offset.y);
++        const int x_end = common::min(size.x, size_.x - offset.x);
++        const int y_end = common::min(size.y, size_.y - offset.y);
++
++        for (int y = y_begin; y < y_end; y++) {
++            const std::uint8_t *row = src + static_cast<std::size_t>(y) * row_bytes;
++            if (data_size && (static_cast<std::size_t>(y) * row_bytes + static_cast<std::size_t>(x_end) * bytes_pp > data_size)) {
++                // The caller's buffer is shorter than the rectangle: stop rather than read past it.
++                break;
++            }
++
++            std::uint32_t *dest = pixels_.data() + static_cast<std::size_t>(offset.y + y) * size_.x + offset.x;
++            for (int x = x_begin; x < x_end; x++) {
++                dest[x] = soft_convert_pixel(row + static_cast<std::size_t>(x) * bytes_pp, data_format, data_type);
++            }
++        }
++    }
++
++    std::uint32_t soft_texture::fetch_raw(int x, int y) const {
++        if (pixels_.empty()) {
++            return 0;
++        }
++
++        x = common::clamp(0, size_.x - 1, x);
++        y = common::clamp(0, size_.y - 1, y);
++        return pixels_[static_cast<std::size_t>(y) * size_.x + x];
++    }
++
++    static inline std::uint32_t soft_swizzle_channel(const std::uint32_t raw, const channel_swizzle sw) {
++        switch (sw) {
++        case channel_swizzle::red:
++            return soft_red(raw);
++        case channel_swizzle::green:
++            return soft_green(raw);
++        case channel_swizzle::blue:
++            return soft_blue(raw);
++        case channel_swizzle::alpha:
++            return soft_alpha(raw);
++        case channel_swizzle::one:
++            return 255;
++        case channel_swizzle::zero:
++        default:
++            return 0;
++        }
++    }
++
++    std::uint32_t soft_texture::fetch(int x, int y) const {
++        const std::uint32_t raw = fetch_raw(x, y);
++        if ((swizzle_[0] == channel_swizzle::red) && (swizzle_[1] == channel_swizzle::green) && (swizzle_[2] == channel_swizzle::blue)
++            && (swizzle_[3] == channel_swizzle::alpha)) {
++            return raw;
++        }
++
++        return soft_pack(soft_swizzle_channel(raw, swizzle_[0]), soft_swizzle_channel(raw, swizzle_[1]),
++            soft_swizzle_channel(raw, swizzle_[2]), soft_swizzle_channel(raw, swizzle_[3]));
++    }
++
++    // Renderbuffer ----------------------------------------------------------------------------------------------------
++
++    soft_renderbuffer::soft_renderbuffer()
++        : size_(0, 0)
++        , format_(texture_format::none) {
++    }
++
++    bool soft_renderbuffer::create(graphics_driver *driver, const vec2 &size, const texture_format format) {
++        size_ = size;
++        format_ = format;
++        return true;
++    }
++
++    void soft_renderbuffer::bind(graphics_driver *driver, const int binding) {
++    }
++
++    void soft_renderbuffer::unbind(graphics_driver *driver) {
++    }
++
++    // Framebuffer -----------------------------------------------------------------------------------------------------
++
++    soft_framebuffer::soft_framebuffer(const std::vector<drawable *> color_buffer_list, const std::vector<int> &face_index_of_color_buffers,
++        drawable *depth_buffer, drawable *stencil_buffer, const int face_index_of_depth_buffer, const int face_index_of_stencil_buffer)
++        : framebuffer(color_buffer_list, depth_buffer, stencil_buffer)
++        , draw_index_(0)
++        , read_index_(0)
++        , bound_driver_(nullptr) {
++    }
++
++    soft_framebuffer::~soft_framebuffer() {
++        if (bound_driver_) {
++            bound_driver_->on_framebuffer_destroyed(this);
++        }
++    }
++
++    void soft_framebuffer::bind(graphics_driver *driver, const framebuffer_bind_type type_bind) {
++        bound_driver_ = reinterpret_cast<soft_graphics_driver *>(driver);
++        bound_driver_->on_framebuffer_bound(this, type_bind);
++    }
++
++    void soft_framebuffer::unbind(graphics_driver *driver) {
++        soft_graphics_driver *drv = reinterpret_cast<soft_graphics_driver *>(driver);
++        drv->on_framebuffer_unbound(this);
++    }
++
++    std::int32_t soft_framebuffer::set_color_buffer(drawable *tex, const int face_index, const std::int32_t position) {
++        if (position < 0) {
++            auto free_slot = std::find(color_buffers.begin(), color_buffers.end(), nullptr);
++            if (free_slot != color_buffers.end()) {
++                *free_slot = tex;
++                return static_cast<std::int32_t>(std::distance(color_buffers.begin(), free_slot));
++            }
++
++            color_buffers.push_back(tex);
++            return static_cast<std::int32_t>(color_buffers.size() - 1);
++        }
++
++        if (static_cast<std::size_t>(position) >= color_buffers.size()) {
++            color_buffers.resize(position + 1, nullptr);
++        }
++
++        color_buffers[position] = tex;
++        return position;
++    }
++
++    bool soft_framebuffer::set_depth_stencil_buffer(drawable *depth, drawable *stencil, const int depth_face_index, const int stencil_face_index) {
++        depth_buffer = depth;
++        stencil_buffer = stencil;
++        return true;
++    }
++
++    bool soft_framebuffer::set_draw_buffer(const std::int32_t attachment_id) {
++        if (!is_attachment_id_valid(attachment_id)) {
++            return false;
++        }
++
++        draw_index_ = attachment_id;
++        return true;
++    }
++
++    bool soft_framebuffer::set_read_buffer(const std::int32_t attachment_id) {
++        if (!is_attachment_id_valid(attachment_id)) {
++            return false;
++        }
++
++        read_index_ = attachment_id;
++        return true;
++    }
++
++    bool soft_framebuffer::remove_color_buffer(const std::int32_t position) {
++        if (!is_attachment_id_valid(position)) {
++            return false;
++        }
++
++        color_buffers[position] = nullptr;
++        return true;
++    }
++
++    static soft_texture *soft_attachment_texture(const std::vector<drawable *> &buffers, const std::int32_t index) {
++        if ((index < 0) || (static_cast<std::size_t>(index) >= buffers.size()) || !buffers[index]) {
++            return nullptr;
++        }
++
++        drawable *d = buffers[index];
++        if (d->get_drawable_type() != DRAWABLE_TYPE_TEXTURE) {
++            return nullptr;
++        }
++
++        return reinterpret_cast<soft_texture *>(d);
++    }
++
++    soft_texture *soft_framebuffer::draw_texture() const {
++        return soft_attachment_texture(color_buffers, draw_index_);
++    }
++
++    soft_texture *soft_framebuffer::read_texture() const {
++        return soft_attachment_texture(color_buffers, read_index_);
++    }
++
++    bool soft_framebuffer::blit(const eka2l1::rect &source_rect, const eka2l1::rect &dest_rect, const std::uint32_t flags,
++        const filter_option copy_filter) {
++        // As glBlitFramebuffer: from this framebuffer (bound for reading) into the one bound for drawing.
++        if (!(flags & draw_buffer_bit_color_buffer) || !bound_driver_) {
++            return false;
++        }
++
++        soft_framebuffer *dest_fb = bound_driver_->current_draw_framebuffer();
++        soft_texture *source = read_texture();
++        soft_texture *dest = dest_fb ? dest_fb->draw_texture() : bound_driver_->swapchain_texture();
++
++        if (!source || !dest || !source->has_pixels() || !dest->has_pixels() || (dest_rect.size.x <= 0) || (dest_rect.size.y <= 0)
++            || (source_rect.size.x <= 0) || (source_rect.size.y <= 0)) {
++            return false;
++        }
++
++        for (int y = 0; y < dest_rect.size.y; y++) {
++            const int dy = dest_rect.top.y + y;
++            if ((dy < 0) || (dy >= dest->height())) {
++                continue;
++            }
++
++            const int sy = source_rect.top.y + static_cast<int>((static_cast<std::int64_t>(y) * source_rect.size.y) / dest_rect.size.y);
++            std::uint32_t *dest_row = dest->pixels() + static_cast<std::size_t>(dy) * dest->width();
++
++            for (int x = 0; x < dest_rect.size.x; x++) {
++                const int dx = dest_rect.top.x + x;
++                if ((dx < 0) || (dx >= dest->width())) {
++                    continue;
++                }
++
++                const int sx = source_rect.top.x + static_cast<int>((static_cast<std::int64_t>(x) * source_rect.size.x) / dest_rect.size.x);
++                dest_row[dx] = source->fetch_raw(sx, sy);
++            }
++        }
++
++        return true;
++    }
++
++    bool soft_read_pixels(const soft_texture *source, const texture_format type, const texture_data_type dest_format,
++        const eka2l1::point &pos, const eka2l1::object_size &size, std::uint8_t *buffer_ptr, const bool flip_rows) {
++        if (!source || !buffer_ptr || (size.x <= 0) || (size.y <= 0)) {
++            return false;
++        }
++
++        if ((type != texture_format::rgb) && (type != texture_format::rgba) && (type != texture_format::rgba4)) {
++            LOG_ERROR(DRIVER_GRAPHICS, "Software driver: framebuffer read only supports RGB/RGBA/RGBA4 (got format={})", static_cast<int>(type));
++            return false;
++        }
++
++        if (((type == texture_format::rgba4) && (dest_format != texture_data_type::ushort_4_4_4_4))
++            || ((type == texture_format::rgb) && (dest_format != texture_data_type::ushort_5_6_5))
++            || ((type == texture_format::rgba) && (dest_format != texture_data_type::ubyte))) {
++            LOG_ERROR(DRIVER_GRAPHICS, "Software driver: conflicting read back type/format!");
++            return false;
++        }
++
++        // 16-bit rows are padded to 4 bytes (GL's pack alignment), RGBA rows are 4 bytes a pixel already.
++        const std::size_t row_bytes = (type == texture_format::rgba) ? static_cast<std::size_t>(size.x) * 4
++                                                                     : ((static_cast<std::size_t>(size.x) * 2 + 3) & ~std::size_t(3));
++
++        for (int y = 0; y < size.y; y++) {
++            const int sy = pos.y + (flip_rows ? (size.y - 1 - y) : y);
++            std::uint8_t *row = buffer_ptr + static_cast<std::size_t>(y) * row_bytes;
++
++            for (int x = 0; x < size.x; x++) {
++                const std::uint32_t p = source->fetch_raw(pos.x + x, sy);
++
++                switch (type) {
++                case texture_format::rgba: {
++                    std::memcpy(row + static_cast<std::size_t>(x) * 4, &p, 4);
++                    break;
++                }
++
++                case texture_format::rgb: {
++                    const std::uint16_t packed = static_cast<std::uint16_t>(((soft_red(p) & 0xF8) << 8) | ((soft_green(p) & 0xFC) << 3)
++                        | (soft_blue(p) >> 3));
++                    std::memcpy(row + static_cast<std::size_t>(x) * 2, &packed, 2);
++                    break;
++                }
++
++                case texture_format::rgba4: {
++                    const std::uint16_t packed = static_cast<std::uint16_t>(((soft_red(p) / 17) << 12) | ((soft_green(p) / 17) << 8)
++                        | ((soft_blue(p) / 17) << 4) | (soft_alpha(p) / 17));
++                    std::memcpy(row + static_cast<std::size_t>(x) * 2, &packed, 2);
++                    break;
++                }
++
++                default:
++                    break;
++                }
++            }
++        }
++
++        return true;
++    }
++
++    bool soft_framebuffer::read(const texture_format type, const texture_data_type dest_format, const eka2l1::point &pos,
++        const eka2l1::object_size &size, std::uint8_t *buffer_ptr) {
++        return soft_read_pixels(read_texture(), type, dest_format, pos, size, buffer_ptr, false);
++    }
++
++    // Buffers, shaders, layouts: kept, not used --------------------------------------------------------------------------
++
++    void soft_buffer::bind(graphics_driver *driver) {
++    }
++
++    void soft_buffer::unbind(graphics_driver *driver) {
++    }
++
++    bool soft_buffer::create(graphics_driver *driver, const void *data, const std::size_t initial_size, const buffer_upload_hint use_hint) {
++        data_.assign(initial_size, 0);
++        if (data && initial_size) {
++            std::memcpy(data_.data(), data, initial_size);
++        }
++
++        return true;
++    }
++
++    void soft_buffer::update_data(graphics_driver *driver, const void *data, const std::size_t offset, const std::size_t size) {
++        if (!data || (offset + size > data_.size())) {
++            return;
++        }
++
++        std::memcpy(data_.data() + offset, data, size);
++    }
++
++    bool soft_shader_module::create(graphics_driver *driver, const char *data, const std::size_t size, const shader_module_type type,
++        std::string *compile_log) {
++        return true;
++    }
++
++    bool soft_shader_program::create(graphics_driver *driver, shader_module *vertex_module, shader_module *fragment_module, std::string *link_log) {
++        return true;
++    }
++
++    bool soft_shader_program::use(graphics_driver *driver) {
++        return true;
++    }
++
++    std::optional<int> soft_shader_program::get_uniform_location(const std::string &name) {
++        return std::nullopt;
++    }
++
++    std::optional<int> soft_shader_program::get_attrib_location(const std::string &name) {
++        return std::nullopt;
++    }
++
++    bool soft_input_descriptors::modify(drivers::graphics_driver *drv, input_descriptor *descs, const int count) {
++        return true;
++    }
++}
+diff --git a/src/emu/drivers/src/graphics/buffer.cpp b/src/emu/drivers/src/graphics/buffer.cpp
+index 53d4546ce..ffe0e9768 100644
+--- a/src/emu/drivers/src/graphics/buffer.cpp
++++ b/src/emu/drivers/src/graphics/buffer.cpp
+@@ -1,13 +1,21 @@
++#if !defined(EKA2L1_FUNKEY)
+ #include <drivers/graphics/backend/ogl/buffer_ogl.h>
++#endif
++#include <drivers/graphics/backend/soft/objects_soft.h>
+ #include <drivers/graphics/buffer.h>
+ #include <drivers/graphics/graphics.h>
+ 
+ namespace eka2l1::drivers {
+     std::unique_ptr<buffer> make_buffer(graphics_driver *driver) {
+         switch (driver->get_current_api()) {
++#if !defined(EKA2L1_FUNKEY)
+         case graphic_api::opengl: {
+             return std::make_unique<ogl_buffer>();
+         }
++#endif
++
++        case graphic_api::software:
++            return std::make_unique<soft_buffer>();
+ 
+         default:
+             break;
+@@ -15,4 +23,4 @@ namespace eka2l1::drivers {
+ 
+         return nullptr;
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/emu/drivers/src/graphics/fb.cpp b/src/emu/drivers/src/graphics/fb.cpp
+index 86ee7ae54..05a5e422c 100644
+--- a/src/emu/drivers/src/graphics/fb.cpp
++++ b/src/emu/drivers/src/graphics/fb.cpp
+@@ -1,23 +1,27 @@
+ /*
+  * Copyright (c) 2019 EKA2L1 Team.
+- * 
+- * This file is part of EKA2L1 project 
+- * 
++ *
++ * This file is part of EKA2L1 project
++ * (see bentokun.github.com/EKA2L1).
++ *
+  * This program is free software: you can redistribute it and/or modify
+  * it under the terms of the GNU General Public License as published by
+  * the Free Software Foundation, either version 3 of the License, or
+  * (at your option) any later version.
+- * 
++ *
+  * This program is distributed in the hope that it will be useful,
+  * but WITHOUT ANY WARRANTY; without even the implied warranty of
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  * GNU General Public License for more details.
+- * 
++ *
+  * You should have received a copy of the GNU General Public License
+  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#if !defined(EKA2L1_FUNKEY)
+ #include <drivers/graphics/backend/ogl/fb_ogl.h>
++#endif
++#include <drivers/graphics/backend/soft/objects_soft.h>
+ #include <drivers/graphics/fb.h>
+ #include <drivers/graphics/graphics.h>
+ 
+@@ -38,10 +42,15 @@ namespace eka2l1::drivers {
+         const std::vector<int> &face_indicies, drawable *depth_buffer, const int depth_face_index,
+         drawable *stencil_buffer, const int stencil_face_index) {
+         switch (driver->get_current_api()) {
++#if !defined(EKA2L1_FUNKEY)
+         case graphic_api::opengl: {
+             return std::make_unique<ogl_framebuffer>(color_buffer_list, face_indicies, depth_buffer, stencil_buffer, depth_face_index, stencil_face_index);
+             break;
+         }
++#endif
++
++        case graphic_api::software:
++            return std::make_unique<soft_framebuffer>(color_buffer_list, face_indicies, depth_buffer, stencil_buffer, depth_face_index, stencil_face_index);
+ 
+         default:
+             break;
+diff --git a/src/emu/drivers/src/graphics/graphics.cpp b/src/emu/drivers/src/graphics/graphics.cpp
+index 59b8f2a57..6e66a83fc 100644
+--- a/src/emu/drivers/src/graphics/graphics.cpp
++++ b/src/emu/drivers/src/graphics/graphics.cpp
+@@ -1,23 +1,27 @@
+ /*
+  * Copyright (c) 2019 EKA2L1 Team.
+- * 
+- * This file is part of EKA2L1 project 
+- * 
++ *
++ * This file is part of EKA2L1 project
++ * (see bentokun.github.com/EKA2L1).
++ *
+  * This program is free software: you can redistribute it and/or modify
+  * it under the terms of the GNU General Public License as published by
+  * the Free Software Foundation, either version 3 of the License, or
+  * (at your option) any later version.
+- * 
++ *
+  * This program is distributed in the hope that it will be useful,
+  * but WITHOUT ANY WARRANTY; without even the implied warranty of
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  * GNU General Public License for more details.
+- * 
++ *
+  * You should have received a copy of the GNU General Public License
+  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#if !defined(EKA2L1_FUNKEY)
+ #include <drivers/graphics/backend/ogl/graphics_ogl.h>
++#endif
++#include <drivers/graphics/backend/soft/graphics_soft.h>
+ #include <drivers/graphics/graphics.h>
+ 
+ #include <common/log.h>
+@@ -26,9 +30,15 @@
+ namespace eka2l1::drivers {
+     graphics_driver_ptr create_graphics_driver(const graphic_api api, const window_system_info &info) {
+         switch (api) {
++#if !defined(EKA2L1_FUNKEY)
+         case graphic_api::opengl: {
+             return std::make_unique<ogl_graphics_driver>(info);
+         }
++#endif
++
++        case graphic_api::software: {
++            return std::make_unique<soft_graphics_driver>();
++        }
+ 
+         default:
+             break;
+diff --git a/src/emu/drivers/src/graphics/input_desc.cpp b/src/emu/drivers/src/graphics/input_desc.cpp
+index 19dca0f64..a202637a1 100644
+--- a/src/emu/drivers/src/graphics/input_desc.cpp
++++ b/src/emu/drivers/src/graphics/input_desc.cpp
+@@ -1,31 +1,20 @@
+-/*
+- * Copyright (c) 2022 EKA2L1 Team.
+- * 
+- * This file is part of EKA2L1 project.
+- * 
+- * This program is free software: you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License as published by
+- * the Free Software Foundation, either version 3 of the License, or
+- * (at your option) any later version.
+- * 
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- * GNU General Public License for more details.
+- * 
+- * You should have received a copy of the GNU General Public License
+- * along with this program. If not, see <http://www.gnu.org/licenses/>.
+- */
+-
+ #include <drivers/graphics/input_desc.h>
++#if !defined(EKA2L1_FUNKEY)
+ #include <drivers/graphics/backend/ogl/input_desc_ogl.h>
++#endif
++#include <drivers/graphics/backend/soft/objects_soft.h>
+ #include <drivers/graphics/graphics.h>
+ 
+ namespace eka2l1::drivers {
+     std::unique_ptr<input_descriptors> make_input_descriptors(graphics_driver *driver) {
+         switch (driver->get_current_api()) {
++#if !defined(EKA2L1_FUNKEY)
+         case graphic_api::opengl:
+             return std::make_unique<input_descriptors_ogl>();
++#endif
++
++        case graphic_api::software:
++            return std::make_unique<soft_input_descriptors>();
+ 
+         default:
+             break;
+diff --git a/src/emu/drivers/src/graphics/shader.cpp b/src/emu/drivers/src/graphics/shader.cpp
+index a8ac278cb..804563dc9 100644
+--- a/src/emu/drivers/src/graphics/shader.cpp
++++ b/src/emu/drivers/src/graphics/shader.cpp
+@@ -18,7 +18,10 @@
+  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#if !defined(EKA2L1_FUNKEY)
+ #include <drivers/graphics/backend/ogl/shader_ogl.h>
++#endif
++#include <drivers/graphics/backend/soft/objects_soft.h>
+ #include <drivers/graphics/graphics.h>
+ #include <drivers/graphics/shader.h>
+ 
+@@ -27,9 +30,14 @@
+ namespace eka2l1::drivers {
+     std::unique_ptr<shader_module> make_shader_module(graphics_driver *driver) {
+         switch (driver->get_current_api()) {
++#if !defined(EKA2L1_FUNKEY)
+         case graphic_api::opengl: {
+             return std::make_unique<ogl_shader_module>();
+         }
++#endif
++
++        case graphic_api::software:
++            return std::make_unique<soft_shader_module>();
+ 
+         default:
+             break;
+@@ -40,9 +48,14 @@ namespace eka2l1::drivers {
+ 
+     std::unique_ptr<shader_program> make_shader_program(graphics_driver *driver) {
+         switch (driver->get_current_api()) {
++#if !defined(EKA2L1_FUNKEY)
+         case graphic_api::opengl: {
+             return std::make_unique<ogl_shader_program>();
+         }
++#endif
++
++        case graphic_api::software:
++            return std::make_unique<soft_shader_program>();
+ 
+         default:
+             break;
+diff --git a/src/emu/drivers/src/graphics/texture.cpp b/src/emu/drivers/src/graphics/texture.cpp
+index 6314533df..b3ce5cb2d 100644
+--- a/src/emu/drivers/src/graphics/texture.cpp
++++ b/src/emu/drivers/src/graphics/texture.cpp
+@@ -1,33 +1,42 @@
+ /*
+  * Copyright (c) 2019 EKA2L1 Team.
+- * 
+- * This file is part of EKA2L1 project 
+- * 
++ *
++ * This file is part of EKA2L1 project
++ * (see bentokun.github.com/EKA2L1).
++ *
+  * This program is free software: you can redistribute it and/or modify
+  * it under the terms of the GNU General Public License as published by
+  * the Free Software Foundation, either version 3 of the License, or
+  * (at your option) any later version.
+- * 
++ *
+  * This program is distributed in the hope that it will be useful,
+  * but WITHOUT ANY WARRANTY; without even the implied warranty of
+  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  * GNU General Public License for more details.
+- * 
++ *
+  * You should have received a copy of the GNU General Public License
+  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#if !defined(EKA2L1_FUNKEY)
+ #include <drivers/graphics/backend/ogl/texture_ogl.h>
++#endif
++#include <drivers/graphics/backend/soft/objects_soft.h>
+ #include <drivers/graphics/graphics.h>
+ #include <drivers/graphics/texture.h>
+ 
+ namespace eka2l1::drivers {
+     texture_ptr make_texture(graphics_driver *driver) {
+         switch (driver->get_current_api()) {
++#if !defined(EKA2L1_FUNKEY)
+         case graphic_api::opengl: {
+             return std::make_unique<ogl_texture>();
+             break;
+         }
++#endif
++
++        case graphic_api::software:
++            return std::make_unique<soft_texture>();
+ 
+         default:
+             break;
+@@ -35,13 +44,18 @@ namespace eka2l1::drivers {
+ 
+         return nullptr;
+     }
+-    
++
+     renderbuffer_ptr make_renderbuffer(graphics_driver *driver) {
+         switch (driver->get_current_api()) {
++#if !defined(EKA2L1_FUNKEY)
+         case graphic_api::opengl: {
+             return std::make_unique<ogl_renderbuffer>();
+             break;
+         }
++#endif
++
++        case graphic_api::software:
++            return std::make_unique<soft_renderbuffer>();
+ 
+         default:
+             break;

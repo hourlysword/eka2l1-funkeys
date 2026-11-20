@@ -1,0 +1,372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Wed, 28 Oct 2026 19:53:08 -0400
+Subject: [PATCH] 12L1R: memory accesses' slow paths out of line
+
+Each guest load or store carried its slow path inline: on a TLB miss,
+push four registers, set up the arguments, call the C++ router, pop and
+move the result; a dozen instructions that a hit jumps over, filling
+the instruction cache around the game's hot loops. The slow path is now
+emitted after the block's end (finalize) and jumps back; the inline code
+keeps a branch to it.
+---
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |   3 +
+ src/emu/cpu/src/12l1r/visit_session.cpp       | 262 +++++++++---------
+ 2 files changed, 140 insertions(+), 125 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index 4e79f6743..0028404cb 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -60,6 +60,9 @@ namespace eka2l1::arm::r12l1 {
+ 
+         std::uint32_t last_inst_count_;
+ 
++        // Code emitted after the block's end, out of line: the slow paths of memory accesses (finalize)
++        std::vector<std::function<void()>> far_code_;
++
+ #if R12L1_ENABLE_FUZZ
+         std::uint8_t *fuzz_jump_ptr = nullptr;
+         std::uint8_t *fuzz_end = nullptr;
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index 69ea204ca..47ca2a37f 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -716,71 +716,35 @@ namespace eka2l1::arm::r12l1 {
+         }
+ 
+         big_block_->CMP(host_base_addr, 0);
+-        auto lookup_good = big_block_->B_CC(common::CC_NEQ);
+-
+-        // Here we fallback to old friend. hmmmm
+-        // Calculate the address
+-        big_block_->PUSH(4, common::armgen::R1, common::armgen::R2, common::armgen::R3, common::armgen::R12);
+-
+-        bool save_target1 = false;
+-        bool save_target2 = false;
+-
+-        if (!read) {
+-            // With lower order, R1 got overwritten first. And comes with R2 and R3.
+-            // So we only need to check if target mapped is R1 in the case, if so
+-            // Preserve R1 in case target mapped is it
+-            if (target_mapped == common::armgen::R1) {
+-                big_block_->MOV(ALWAYS_SCRATCH2, target_mapped);
+-                save_target1 = true;
+-            }
+-
+-            // For 64-bit store, R1 and R2 this time got overwritten before moving our high value
+-            // to R3. So we need to check if they are either R1 or R2, if so remember it to temp register
+-            if ((bit_count == 64) && ((target_mapped_2 == common::armgen::R1) || (target_mapped_2 == common::armgen::R2))) {
+-                big_block_->MOV(ALWAYS_SCRATCH1, target_mapped_2);
+-                save_target2 = true;
+-            }
+-        }
+-
+-        if (base_mapped != common::armgen::R1)
+-            big_block_->MOV(common::armgen::R1, base_mapped);
+-
+-        if (!read) {
+-            if (save_target1) {
+-                // Move back the preserved value
+-                big_block_->MOV(common::armgen::R2, ALWAYS_SCRATCH2);
+-            } else {
+-                big_block_->MOV(common::armgen::R2, target_mapped);
+-            }
+-
+-            if (bit_count == 64) {
+-                if (save_target2) {
+-                    // Move back the preserved value
+-                    big_block_->MOV(common::armgen::R3, ALWAYS_SCRATCH1);
+-                } else {
+-                    big_block_->MOV(common::armgen::R3, target_mapped_2);
+-                }
+-            }
+-        }
+-
+-        big_block_->MOVI2R(common::armgen::R0, reinterpret_cast<std::uint32_t>(big_block_));
++        const common::armgen::fixup_branch to_slow_path = big_block_->B_CC(common::CC_EQ);
+ 
+         if (read) {
+             switch (bit_count) {
+             case 8:
+-                big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_read_byte_router);
++                if (is_signed)
++                    big_block_->LDRSB(target_mapped, host_base_addr, 0, true, true, false);
++                else
++                    big_block_->LDRB(target_mapped, host_base_addr, 0, true, true, false);
++
+                 break;
+ 
+             case 16:
+-                big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_read_word_router);
++                if (is_signed)
++                    big_block_->LDRSH(target_mapped, host_base_addr, 0, true, true, false);
++                else
++                    big_block_->LDRH(target_mapped, host_base_addr, 0, true, true, false);
++
+                 break;
+ 
+             case 32:
+-                big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_read_dword_router);
++                big_block_->LDR(target_mapped, host_base_addr, 0, true, true, false);
+                 break;
+ 
++            // ARM requires you to have two consecutive registers on LDRD.
++            // So it's just better to use two LDRs, our register mapping maybe nuts
+             case 64:
+-                big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_read_qword_router);
++                big_block_->LDR(target_mapped, host_base_addr, 0, true, true, false);
++                big_block_->LDR(target_mapped_2, host_base_addr, 4, true, true, false);
+                 break;
+ 
+             default:
+@@ -790,19 +754,22 @@ namespace eka2l1::arm::r12l1 {
+         } else {
+             switch (bit_count) {
+             case 8:
+-                big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_write_byte_router);
++                big_block_->STRB(target_mapped, host_base_addr, 0, true, true, false);
+                 break;
+ 
+             case 16:
+-                big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_write_word_router);
++                big_block_->STRH(target_mapped, host_base_addr, 0, true, true, false);
+                 break;
+ 
+             case 32:
+-                big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_write_dword_router);
++                big_block_->STR(target_mapped, host_base_addr, 0, true, true, false);
+                 break;
+ 
++            // ARM requires you to have two consecutive registers on LDRD.
++            // So it's just better to use two LDRs, our register mapping maybe nuts
+             case 64:
+-                big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_write_qword_router);
++                big_block_->STR(target_mapped, host_base_addr, 0, true, true, false);
++                big_block_->STR(target_mapped_2, host_base_addr, 4, true, true, false);
+                 break;
+ 
+             default:
+@@ -811,22 +778,76 @@ namespace eka2l1::arm::r12l1 {
+             }
+         }
+ 
+-        if (read && (bit_count == 64)) {
+-            // Remember the high part
+-            big_block_->MOV(ALWAYS_SCRATCH2, common::armgen::R1);
+-        }
++        // The slow path, for a TLB miss, is emitted after the block's end (finalize), where it stays out of the
++        // instruction cache's way, and comes back here. It runs with the registers as they are at this point.
++        const std::uint8_t *slow_path_return = big_block_->get_code_pointer();
++        far_code_.push_back([this, to_slow_path, slow_path_return, read, bit_count, is_signed, base_mapped,
++                                target_mapped, target_mapped_2]() {
++            big_block_->set_jump_target(to_slow_path);
++
++            // Here we fallback to old friend. hmmmm
++            // Calculate the address
++            big_block_->PUSH(4, common::armgen::R1, common::armgen::R2, common::armgen::R3, common::armgen::R12);
++
++            bool save_target1 = false;
++            bool save_target2 = false;
++
++            if (!read) {
++                // With lower order, R1 got overwritten first. And comes with R2 and R3.
++                // So we only need to check if target mapped is R1 in the case, if so
++                // Preserve R1 in case target mapped is it
++                if (target_mapped == common::armgen::R1) {
++                    big_block_->MOV(ALWAYS_SCRATCH2, target_mapped);
++                    save_target1 = true;
++                }
+ 
+-        big_block_->POP(4, common::armgen::R1, common::armgen::R2, common::armgen::R3, common::armgen::R12);
++                // For 64-bit store, R1 and R2 this time got overwritten before moving our high value
++                // to R3. So we need to check if they are either R1 or R2, if so remember it to temp register
++                if ((bit_count == 64) && ((target_mapped_2 == common::armgen::R1) || (target_mapped_2 == common::armgen::R2))) {
++                    big_block_->MOV(ALWAYS_SCRATCH1, target_mapped_2);
++                    save_target2 = true;
++                }
++            }
+ 
+-        if (read) {
+-            if (is_signed) {
++            if (base_mapped != common::armgen::R1)
++                big_block_->MOV(common::armgen::R1, base_mapped);
++
++            if (!read) {
++                if (save_target1) {
++                    // Move back the preserved value
++                    big_block_->MOV(common::armgen::R2, ALWAYS_SCRATCH2);
++                } else {
++                    big_block_->MOV(common::armgen::R2, target_mapped);
++                }
++
++                if (bit_count == 64) {
++                    if (save_target2) {
++                        // Move back the preserved value
++                        big_block_->MOV(common::armgen::R3, ALWAYS_SCRATCH1);
++                    } else {
++                        big_block_->MOV(common::armgen::R3, target_mapped_2);
++                    }
++                }
++            }
++
++            big_block_->MOVI2R(common::armgen::R0, reinterpret_cast<std::uint32_t>(big_block_));
++
++            if (read) {
+                 switch (bit_count) {
+                 case 8:
+-                    big_block_->SXTB(target_mapped, common::armgen::R0);
++                    big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_read_byte_router);
+                     break;
+ 
+                 case 16:
+-                    big_block_->SXTH(target_mapped, common::armgen::R0);
++                    big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_read_word_router);
++                    break;
++
++                case 32:
++                    big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_read_dword_router);
++                    break;
++
++                case 64:
++                    big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_read_qword_router);
+                     break;
+ 
+                 default:
+@@ -834,78 +855,62 @@ namespace eka2l1::arm::r12l1 {
+                     break;
+                 }
+             } else {
+-                big_block_->MOV(target_mapped, common::armgen::R0);
+-
+-                if (bit_count == 64) {
+-                    big_block_->MOV(target_mapped_2, ALWAYS_SCRATCH2);
+-                }
+-            }
+-        }
+-
+-        auto done_all = big_block_->B();
+-        big_block_->set_jump_target(lookup_good);
+-
+-        if (read) {
+-            switch (bit_count) {
+-            case 8:
+-                if (is_signed)
+-                    big_block_->LDRSB(target_mapped, host_base_addr, 0, true, true, false);
+-                else
+-                    big_block_->LDRB(target_mapped, host_base_addr, 0, true, true, false);
+-
+-                break;
++                switch (bit_count) {
++                case 8:
++                    big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_write_byte_router);
++                    break;
+ 
+-            case 16:
+-                if (is_signed)
+-                    big_block_->LDRSH(target_mapped, host_base_addr, 0, true, true, false);
+-                else
+-                    big_block_->LDRH(target_mapped, host_base_addr, 0, true, true, false);
++                case 16:
++                    big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_write_word_router);
++                    break;
+ 
+-                break;
++                case 32:
++                    big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_write_dword_router);
++                    break;
+ 
+-            case 32:
+-                big_block_->LDR(target_mapped, host_base_addr, 0, true, true, false);
+-                break;
++                case 64:
++                    big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_write_qword_router);
++                    break;
+ 
+-            // ARM requires you to have two consecutive registers on LDRD.
+-            // So it's just better to use two LDRs, our register mapping maybe nuts
+-            case 64:
+-                big_block_->LDR(target_mapped, host_base_addr, 0, true, true, false);
+-                big_block_->LDR(target_mapped_2, host_base_addr, 4, true, true, false);
+-                break;
++                default:
++                    assert(false);
++                    break;
++                }
++            }
+ 
+-            default:
+-                assert(false);
+-                break;
++            if (read && (bit_count == 64)) {
++                // Remember the high part
++                big_block_->MOV(ALWAYS_SCRATCH2, common::armgen::R1);
+             }
+-        } else {
+-            switch (bit_count) {
+-            case 8:
+-                big_block_->STRB(target_mapped, host_base_addr, 0, true, true, false);
+-                break;
+ 
+-            case 16:
+-                big_block_->STRH(target_mapped, host_base_addr, 0, true, true, false);
+-                break;
++            big_block_->POP(4, common::armgen::R1, common::armgen::R2, common::armgen::R3, common::armgen::R12);
+ 
+-            case 32:
+-                big_block_->STR(target_mapped, host_base_addr, 0, true, true, false);
+-                break;
++            if (read) {
++                if (is_signed) {
++                    switch (bit_count) {
++                    case 8:
++                        big_block_->SXTB(target_mapped, common::armgen::R0);
++                        break;
+ 
+-            // ARM requires you to have two consecutive registers on LDRD.
+-            // So it's just better to use two LDRs, our register mapping maybe nuts
+-            case 64:
+-                big_block_->STR(target_mapped, host_base_addr, 0, true, true, false);
+-                big_block_->STR(target_mapped_2, host_base_addr, 4, true, true, false);
+-                break;
++                    case 16:
++                        big_block_->SXTH(target_mapped, common::armgen::R0);
++                        break;
+ 
+-            default:
+-                assert(false);
+-                break;
++                    default:
++                        assert(false);
++                        break;
++                    }
++                } else {
++                    big_block_->MOV(target_mapped, common::armgen::R0);
++
++                    if (bit_count == 64) {
++                        big_block_->MOV(target_mapped_2, ALWAYS_SCRATCH2);
++                    }
++                }
+             }
+-        }
+ 
+-        big_block_->set_jump_target(done_all);
++            big_block_->B(slow_path_return);
++        });
+ 
+         if (!pre_index) {
+             emit_base_mod();
+@@ -1353,6 +1358,13 @@ namespace eka2l1::arm::r12l1 {
+         // Emit links
+         big_block_->emit_block_links(crr_block_);
+ 
++        // The slow paths of the block's memory accesses, out of line (emit_memory_access)
++        for (auto &emit_far_code : far_code_) {
++            emit_far_code();
++        }
++
++        far_code_.clear();
++
+         big_block_->flush_lit_pool();
+         big_block_->edit_block_links(crr_block_, false);
+ 

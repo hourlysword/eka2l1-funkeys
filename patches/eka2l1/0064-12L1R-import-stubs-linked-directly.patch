@@ -1,0 +1,307 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Mon, 9 Nov 2026 17:54:44 -0500
+Subject: [PATCH] 12L1R: import stubs linked directly
+
+A call into another library goes through an import stub, ldr rN, [pc, #k];
+ldr rN, [rN]; bx rN: the game's (ARM) load their import table's slot, the
+ROM's libraries' (Thumb) the slot of the exporting library's export table,
+and jump to the address it holds, through the dispatcher every time. A block
+that starts with such a stub is now translated whole: rN set to the target,
+read when translating, the T bit to the target's bit 0, and a direct link.
+Neither the literal nor the slot changes while the stub's code is loaded (an
+import table is written as its library loads, an export table never, and
+EKA2L1 patches the code it redirects, not the tables), and the block covers
+the literal, so that an IMB of the stub drops it.
+EKA2L1_12L1R_STUB_LINKS=0 goes through the dispatcher as before. In the main
+menu under QEMU: 25% fewer dispatches, 1.3% fewer instructions a frame.
+
+The differential test's new stubs suite calls an ARM or Thumb function
+through such a stub from ARM or Thumb code.
+---
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |   4 +
+ src/emu/cpu/src/12l1r/block_gen.cpp           |   5 +-
+ .../cpu/src/12l1r/tests/r12l1_difftest.cpp    |  90 ++++++++++++-
+ src/emu/cpu/src/12l1r/visit_session.cpp       | 123 ++++++++++++++++++
+ 4 files changed, 220 insertions(+), 2 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index dd4ac73e3..1bed0814c 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -150,6 +150,10 @@ namespace eka2l1::arm::r12l1 {
+         // it (ARM code; in Thumb code the cache loads every destination and spills the least recently used register)
+         void begin_instruction(const vaddress addr, const std::uint32_t inst, const bool thumb);
+ 
++        // An import stub at addr, the block's start, translated whole as a direct link to its target; false if the
++        // code there is no stub (visit_session.cpp)
++        bool translate_import_stub(const vaddress addr);
++
+         // The host address of the guest address in base, or 0 for a miss, in a register of the cache's (the flags
+         // clobbered, ALWAYS_SCRATCH1 used)
+         common::armgen::arm_reg emit_address_lookup(common::armgen::arm_reg base, std::uint8_t **lookup_route = nullptr);
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index d668351ca..da9146f46 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -1092,7 +1092,10 @@ namespace eka2l1::arm::r12l1 {
+ 
+         std::uint32_t inst = 0;
+ 
+-        do {
++        // An import stub is translated whole, as a direct link to its target
++        const bool import_stub = visitor->translate_import_stub(addr);
++
++        if (!import_stub) do {
+             std::uint32_t inst_size = 0;
+ 
+             if (is_thumb) {
+diff --git a/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp b/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
+index 82680f234..3150e3181 100755
+--- a/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
++++ b/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
+@@ -663,6 +663,92 @@ namespace {
+         return p;
+     }
+ 
++    // Calls through an import stub (ldr rN, [pc, #k]; ldr rN, [rN]; bx rN, as the game and the ROM's libraries call
++    // other libraries), from ARM or Thumb code to an ARM or Thumb function, the slot and the function after the stub:
++    // 12L1R links such a stub directly to the function the slot holds
++    program gen_stub_program(rng &r) {
++        program p;
++        p.thumb = r.flip();
++        p.kind = p.thumb ? "thumb-stub" : "arm-stub";
++        reserved_mask = 0;
++        cond_percent = 0;
++        set_common_init(p, r);
++
++        // The pointers of both modes set, as the function's mode may be the other; the stub's register none of them
++        p.init[T_PTR] = DATA_PTR;
++        p.init[T_OFF] = r.range(16) * 4;
++        p.init[A_PTR1] = DATA_PTR;
++        p.init[A_PTR2] = DATA_PTR + 0x400;
++        p.init[A_OFF] = r.range(16) * 4;
++
++        const bool callee_thumb = r.flip();
++        static constexpr std::uint32_t ARM_STUB_REGS[] = { 0, 1, 2, 3, 4, 8, 11, 12 };
++        const std::uint32_t reg = p.thumb ? r.range(5) : ARM_STUB_REGS[r.range(8)];
++
++        std::size_t bl_at = 0;
++        std::size_t literal_at = 0;
++        std::size_t slot_at = 0;
++        std::uint32_t count = 0;
++
++        if (!p.thumb) {
++            bl_at = p.code.size();
++            push32(p.code, 0);
++            push32(p.code, ARM_B_SELF);
++
++            push32(p.code, 0xE59F0004u | (reg << 12)); // ldr rN, [pc, #4]
++            push32(p.code, 0xE5900000u | (reg << 16) | (reg << 12)); // ldr rN, [rN]
++            push32(p.code, 0xE12FFF10u | reg); // bx rN
++        } else {
++            bl_at = p.code.size();
++            push16(p.code, 0);
++            push16(p.code, 0);
++            push16(p.code, 0xE7FEu); // b .
++            if (p.code.size() & 2) push16(p.code, 0x46C0u); // nop: the stub word aligned
++
++            push16(p.code, static_cast<std::uint16_t>(0x4801u | (reg << 8))); // ldr rN, [pc, #4]
++            push16(p.code, static_cast<std::uint16_t>(0x6800u | (reg << 3) | reg)); // ldr rN, [rN]
++            push16(p.code, static_cast<std::uint16_t>(0x4700u | (reg << 3))); // bx rN
++            push16(p.code, 0x46C0u); // nop
++        }
++
++        const std::size_t stub_at = (p.thumb ? (p.code.size() - 8) : (p.code.size() - 12));
++        literal_at = p.code.size();
++        push32(p.code, 0);
++        slot_at = p.code.size();
++        push32(p.code, 0);
++
++        // The function: instructions that leave LR alone, then bx lr
++        const std::size_t func_at = p.code.size();
++        reserved_mask = 1u << 14;
++        if (callee_thumb) {
++            for (std::uint32_t i = 1 + r.range(5); i > 0; i--, count++) push16(p.code, gen_thumb_inst(r));
++            push16(p.code, 0x4770u); // bx lr
++        } else {
++            for (std::uint32_t i = 1 + r.range(5); i > 0; i--, count++) push32(p.code, gen_arm_inst(r));
++            push32(p.code, 0xE12FFF1Eu); // bx lr
++        }
++        reserved_mask = 0;
++
++        auto put32 = [&p](std::size_t at, std::uint32_t w) { std::memcpy(p.code.data() + at, &w, 4); };
++        const std::uint32_t stub = p.addr + static_cast<std::uint32_t>(stub_at);
++        const std::uint32_t from = p.addr + static_cast<std::uint32_t>(bl_at);
++        if (!p.thumb) {
++            put32(bl_at, 0xEB000000u | ((static_cast<std::uint32_t>(static_cast<std::int32_t>(stub - from - 8) / 4))
++                & 0xFFFFFFu));
++        } else {
++            const std::uint32_t offset = stub - (from + 4);
++            const std::uint16_t hi = static_cast<std::uint16_t>(0xF000u | ((offset >> 12) & 0x7FFu));
++            const std::uint16_t lo = static_cast<std::uint16_t>(0xF800u | ((offset >> 1) & 0x7FFu));
++            std::memcpy(p.code.data() + bl_at, &hi, 2);
++            std::memcpy(p.code.data() + bl_at + 2, &lo, 2);
++        }
++        put32(literal_at, p.addr + static_cast<std::uint32_t>(slot_at));
++        put32(slot_at, (p.addr + static_cast<std::uint32_t>(func_at)) | (callee_thumb ? 1u : 0u));
++
++        p.budget = (count + 16) * 4;
++        return p;
++    }
++
+     // -------------------------------------------------------------------------------------------------------------
+ 
+     void report(const program &p, std::uint32_t seed, const full_state &sd, const full_state &sr,
+@@ -768,6 +854,8 @@ namespace {
+                 p = gen_arm_program(r, 4 + r.range(40), 30 + r.range(60));
+             } else if (n == "loops") {
+                 p = gen_arm_loop_program(r);
++            } else if (n == "stubs") {
++                p = gen_stub_program(r);
+             } else {
+                 p = gen_arm_stack_program(r);
+             }
+@@ -805,7 +893,7 @@ int main(int argc, char **argv) {
+     auto rc = make_r12l1_env();
+ 
+     std::uint32_t failures = 0;
+-    for (const char *name : { "mixed", "conditions", "loops", "stack" }) {
++    for (const char *name : { "mixed", "conditions", "loops", "stack", "stubs" }) {
+         if (only.empty() || only == name) {
+             failures += suite(name, *dc, *rc, seed, count);
+         }
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index d3f32fd12..539a9ce01 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -417,6 +417,129 @@ namespace eka2l1::arm::r12l1 {
+         return true;
+     }
+ 
++    // EKA2L1_12L1R_STUB_LINKS=0: import stubs jump through the dispatcher, as before (measurements)
++    static bool stub_links_enabled() {
++        static const bool enabled = []() {
++            const char *value = std::getenv("EKA2L1_12L1R_STUB_LINKS");
++            return !value || (value[0] != '0');
++        }();
++        return enabled;
++    }
++
++    // An import stub: ldr rN, [pc, #k]; ldr rN, [rN]; bx rN. The game's (ARM) load their import table's slot, the ROM's
++    // libraries' (Thumb) the slot of the exporting library's export table, and jump to the address the slot holds:
++    // every call into another library went through the dispatcher there. Neither the literal nor the slot changes while
++    // the stub's code is loaded (an import table is written as its library is loaded, before its code runs, an export
++    // table never, and a library is unloaded only after its importers), so the target is read now and the stub becomes
++    // a direct link: rN set to the target, the T bit to the target's bit 0, the link. The block covers the literal too,
++    // so that the stub's code changing (IMB) drops it.
++    bool visit_session::translate_import_stub(const vaddress addr) {
++        if (!stub_links_enabled()) {
++            return false;
++        }
++
++        const bool thumb = crr_block_->thumb_;
++        std::uint32_t reg = 0;
++        vaddress literal = 0;
++        std::uint32_t first = 0;
++
++        if (thumb) {
++            std::uint32_t word0 = 0;
++            std::uint32_t word1 = 0;
++            const vaddress aligned = addr & ~3u;
++
++            if (!big_block_->read_code_word(aligned, word0) || !big_block_->read_code_word(aligned + 4, word1)) {
++                return false;
++            }
++
++            const std::uint64_t halves = (static_cast<std::uint64_t>(word1) << 32) | word0;
++            const std::uint32_t shift = (addr & 2) ? 16 : 0;
++            const std::uint32_t h0 = static_cast<std::uint32_t>(halves >> shift) & 0xFFFF;
++            const std::uint32_t h1 = static_cast<std::uint32_t>(halves >> (shift + 16)) & 0xFFFF;
++            const std::uint32_t h2 = static_cast<std::uint32_t>(halves >> (shift + 32)) & 0xFFFF;
++
++            // LDR rN, [PC, #imm8 * 4]; LDR rN, [rN, #0]; BX rN
++            if ((h0 & 0xF800) != 0x4800) {
++                return false;
++            }
++
++            reg = (h0 >> 8) & 7;
++            if ((h1 != (0x6800 | (reg << 3) | reg)) || (h2 != (0x4700 | (reg << 3)))) {
++                return false;
++            }
++
++            literal = ((addr + 4) & ~3u) + (h0 & 0xFF) * 4;
++            first = h0;
++        } else {
++            std::uint32_t w0 = 0;
++            std::uint32_t w1 = 0;
++            std::uint32_t w2 = 0;
++
++            if (!big_block_->read_code_word(addr, w0) || !big_block_->read_code_word(addr + 4, w1)
++                || !big_block_->read_code_word(addr + 8, w2)) {
++                return false;
++            }
++
++            // LDR rN, [PC, #+-k]; LDR rN, [rN]; BX rN, unconditional
++            if ((w0 & 0xFF7F0000) != 0xE51F0000) {
++                return false;
++            }
++
++            reg = (w0 >> 12) & 0xF;
++            if ((reg >= 13) || (w1 != (0xE5900000 | (reg << 16) | (reg << 12))) || (w2 != (0xE12FFF10 | reg))) {
++                return false;
++            }
++
++            const std::uint32_t k = w0 & 0xFFF;
++            literal = (w0 & (1 << 23)) ? (addr + 8 + k) : (addr + 8 - k);
++            first = w0;
++        }
++
++        // The literal a few words on, inside the block's range (which ends past it)
++        if ((literal < addr) || (literal - addr > 64)) {
++            return false;
++        }
++
++        std::uint32_t slot = 0;
++        std::uint32_t target = 0;
++        if ((literal & 3) || !big_block_->read_code_word(literal, slot) || (slot & 3)
++            || !big_block_->read_code_word(slot, target)) {
++            return false;
++        }
++
++        const std::uint32_t inst_size = thumb ? 2 : 4;
++
++        // As the first instruction: rN written whole
++        begin_instruction(addr, first, thumb);
++        instruction_regs_.write_only |= (1u << reg);
++
++        const common::armgen::arm_reg guest = static_cast<common::armgen::arm_reg>(common::armgen::R0 + reg);
++        const common::armgen::arm_reg mapped = reg_supplier_.map(guest, ALLOCATE_FLAG_DIRTY);
++        big_block_->MOVI2R(mapped, target);
++
++        // Two instructions counted, the third with the link (emit_direct_link counts the one it is called for)
++        cycle_next(inst_size);
++        cycle_next(inst_size);
++
++        const bool to_thumb = (target & 1) != 0;
++        if (to_thumb != thumb) {
++            if (to_thumb) {
++                big_block_->ORR(CPSR_REG, CPSR_REG, CPSR_THUMB_FLAG_MASK);
++            } else {
++                big_block_->BIC(CPSR_REG, CPSR_REG, CPSR_THUMB_FLAG_MASK);
++            }
++        }
++
++        emit_direct_link(target & ~1u, to_thumb != thumb);
++        cycle_next(inst_size);
++
++        if (literal + 4 > crr_block_->current_address()) {
++            crr_block_->size_ = literal + 4 - addr;
++        }
++
++        return true;
++    }
++
+     void visit_session::begin_instruction(const vaddress addr, const std::uint32_t inst, const bool thumb) {
+         instruction_regs &now = instruction_regs_;
+         now.write_only = 0;

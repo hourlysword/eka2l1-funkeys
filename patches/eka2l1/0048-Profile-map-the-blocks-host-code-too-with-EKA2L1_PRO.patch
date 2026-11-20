@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Fri, 30 Oct 2026 03:19:58 -0400
+Subject: [PATCH] Profile map: the blocks' host code too, with
+ EKA2L1_PROFILE_CODE
+
+With EKA2L1_PROFILE_MAP set, the map names each block of the recompiler's
+code by host and guest address. With EKA2L1_PROFILE_CODE also set to a file
+name, the host code of the dispatcher and of every block goes to that file as
+it is compiled (a record each: host address, size, kind, the bytes), so that a
+sampling profiler's report can read the recompiled code instruction by
+instruction. Branches linked in later are as they were when the block was
+finished.
+---
+ src/emu/common/include/common/profmap.h |  5 ++++
+ src/emu/common/src/profmap.cpp          | 35 +++++++++++++++++++++++++
+ 2 files changed, 40 insertions(+)
+
+diff --git a/src/emu/common/include/common/profmap.h b/src/emu/common/include/common/profmap.h
+index 853f86970..c2201618f 100644
+--- a/src/emu/common/include/common/profmap.h
++++ b/src/emu/common/include/common/profmap.h
+@@ -37,6 +37,11 @@ namespace eka2l1::common {
+      *   F                                              the code cache emptied: host addresses are reused after this
+      *
+      * Numbers are hexadecimal but the instruction count. Without the variable every call returns at once.
++     *
++     * With EKA2L1_PROFILE_CODE also set to a file name, the host code of the dispatch code and of every block goes to
++     * that file as it is compiled, one record each, little-endian: the host address (8 bytes), the size (4), the kind
++     * (4: 0 a block, 1 dispatch code, 2 the code cache emptied, with no bytes), then the code. Branches the recompiler
++     * links in later are as they were when the block was finished.
+      */
+     bool profile_map_enabled();
+ 
+diff --git a/src/emu/common/src/profmap.cpp b/src/emu/common/src/profmap.cpp
+index 2a60e0197..08af2df5f 100644
+--- a/src/emu/common/src/profmap.cpp
++++ b/src/emu/common/src/profmap.cpp
+@@ -29,6 +29,7 @@ namespace eka2l1::common {
+         struct profile_map_file {
+             std::mutex lock_;
+             std::FILE *file_ = nullptr;
++            std::FILE *code_ = nullptr;
+ 
+             profile_map_file() {
+                 const char *path = std::getenv("EKA2L1_PROFILE_MAP");
+@@ -37,9 +38,40 @@ namespace eka2l1::common {
+                     if (file_) {
+                         // Blocks are compiled in bursts: a big buffer keeps the writes off the recompiler's path.
+                         std::setvbuf(file_, nullptr, _IOFBF, 256 * 1024);
++
++                        const char *code_path = std::getenv("EKA2L1_PROFILE_CODE");
++                        if (code_path && code_path[0]) {
++                            code_ = std::fopen(code_path, "wb");
++                            if (code_) {
++                                std::setvbuf(code_, nullptr, _IOFBF, 256 * 1024);
++                            }
++                        }
+                     }
+                 }
+             }
++
++            // One record of the code file (profmap.h); the lock held
++            void write_code(const void *host, const std::size_t size, const std::uint32_t kind) {
++                if (!code_) {
++                    return;
++                }
++
++                std::uint8_t head[16];
++                const std::uint64_t address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(host));
++                const std::uint32_t size32 = static_cast<std::uint32_t>(size);
++                for (int i = 0; i < 8; i++) {
++                    head[i] = static_cast<std::uint8_t>(address >> (8 * i));
++                }
++                for (int i = 0; i < 4; i++) {
++                    head[8 + i] = static_cast<std::uint8_t>(size32 >> (8 * i));
++                    head[12 + i] = static_cast<std::uint8_t>(kind >> (8 * i));
++                }
++
++                std::fwrite(head, 1, sizeof(head), code_);
++                if (size) {
++                    std::fwrite(host, 1, size, code_);
++                }
++            }
+         };
+ 
+         profile_map_file &map_file() {
+@@ -74,6 +106,7 @@ namespace eka2l1::common {
+ 
+         const std::lock_guard<std::mutex> guard(map.lock_);
+         std::fprintf(map.file_, "D %llx %zx\n", host_value(host), host_size);
++        map.write_code(host, host_size, 1);
+     }
+ 
+     void profile_map_block(const void *host, const std::size_t host_size, const std::uint32_t guest,
+@@ -86,6 +119,7 @@ namespace eka2l1::common {
+         const std::lock_guard<std::mutex> guard(map.lock_);
+         std::fprintf(map.file_, "B %llx %zx %08x %x %u %c\n", host_value(host), host_size, guest, guest_size,
+             inst_count, thumb ? 't' : 'a');
++        map.write_code(host, host_size, 0);
+     }
+ 
+     void profile_map_code_flush() {
+@@ -96,5 +130,6 @@ namespace eka2l1::common {
+ 
+         const std::lock_guard<std::mutex> guard(map.lock_);
+         std::fputs("F\n", map.file_);
++        map.write_code(nullptr, 0, 2);
+     }
+ }

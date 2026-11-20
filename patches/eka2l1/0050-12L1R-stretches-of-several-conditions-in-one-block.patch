@@ -1,0 +1,388 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Fri, 30 Oct 2026 03:21:24 -0400
+Subject: [PATCH] 12L1R: stretches of several conditions in one block
+
+A change of condition ended the block: a conditional instruction after a
+compare was a block of its own, with a whole exit (the dirty guest registers
+stored, the flags saved) and entry (the registers loaded again) around it.
+
+A block now holds any number of stretches of one condition each. A
+conditional stretch is still skipped by a branch on the inverse condition;
+where it ends, its path is brought back to the state of the path that skipped
+it: the guest registers it took on stored if dirty and let go, those it let
+go loaded back (reg_cache::emit_reconcile), each register dirty if dirty on
+either path, and the guest's flags put back into the host flags if an access
+left them. The flags needn't be saved at the stretch's start: where the paths
+meet, CPSR_REG counts as holding the guest's flags only if it does on both.
+A branch still ends the block; so does a change of condition while VFP
+registers are held. A stretch's instructions are counted on its own path.
+
+In random condition-heavy programs a block went from 1.3 guest instructions
+to 12.7, its code from 106 host bytes a guest instruction to 75.
+EKA2L1_12L1R_ONE_CONDITION=1 ends blocks at a change of condition again.
+---
+ src/emu/cpu/include/cpu/12l1r/float_marker.h  |   3 +
+ src/emu/cpu/include/cpu/12l1r/reg_cache.h     |   9 ++
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |  13 ++
+ src/emu/cpu/src/12l1r/float_marker.cpp        |  16 ++
+ src/emu/cpu/src/12l1r/reg_cache.cpp           |  41 ++++++
+ src/emu/cpu/src/12l1r/visit_session.cpp       | 137 ++++++++++++++----
+ 6 files changed, 194 insertions(+), 25 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/float_marker.h b/src/emu/cpu/include/cpu/12l1r/float_marker.h
+index 2b35c321f..37533d8bf 100644
+--- a/src/emu/cpu/include/cpu/12l1r/float_marker.h
++++ b/src/emu/cpu/include/cpu/12l1r/float_marker.h
+@@ -47,6 +47,9 @@ namespace eka2l1::arm::r12l1 {
+ 
+         void use(const common::armgen::arm_reg reg, const std::uint32_t use_flags);
+         void sync_state(common::armgen::arm_reg state = CORE_STATE_REG, const bool flush = true);
++
++        // Whether any VFP register is loaded or dirty
++        bool in_use() const;
+     };
+ 
+     // This is the algorithm I took from Dynarmic. Thank you guys!
+diff --git a/src/emu/cpu/include/cpu/12l1r/reg_cache.h b/src/emu/cpu/include/cpu/12l1r/reg_cache.h
+index cf2fd55ec..5dfa81f77 100644
+--- a/src/emu/cpu/include/cpu/12l1r/reg_cache.h
++++ b/src/emu/cpu/include/cpu/12l1r/reg_cache.h
+@@ -97,5 +97,14 @@ namespace eka2l1::arm::r12l1 {
+          *          cache unchanged (an out-of-line path that went through the core state ends in this cache's state).
+          */
+         void emit_reload();
++
++        /**
++         * @brief   Emit code that brings this cache to target's mapping, target being an earlier state of the same
++         *          cache (where a conditional stretch began), so that the stretch's path and the path that skipped it
++         *          meet in one state: guest registers held here but not in the same host register there are stored
++         *          if dirty and let go, those held there but not here are loaded back. Each register then is dirty if
++         *          it is dirty in either state.
++         */
++        void emit_reconcile(const reg_cache &target);
+     };
+ }
+\ No newline at end of file
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index 96add0533..c246fac9c 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -78,6 +78,19 @@ namespace eka2l1::arm::r12l1 {
+         // Code emitted after the block's end, out of line: the slow paths of memory accesses (finalize)
+         std::vector<std::function<void()>> far_code_;
+ 
++        // The conditional stretch being translated (flag_ neither AL nor NV): the register cache, the VFP registers'
++        // state and the instruction count at its start, for its path and the path that skips it to meet again in
++        // one state where it ends (close_region). A block holds any number of stretches, of any conditions.
++        reg_cache region_entry_cache_;
++        float_marker region_entry_floats_;
++        std::uint32_t region_entry_count_ = 0;
++        bool region_entry_cpsr_updated_ = false; ///< cpsr_ever_updated_ at the stretch's start
++        bool region_exited_ = false; ///< The stretch's own path has left the block (an exit was emitted in it)
++        bool host_flags_clobbered_ = false; ///< The host flags don't hold the guest's (an access left them for the next)
++
++        void open_region(common::cc_flags cc);
++        void close_region();
++
+         // The stack run being translated; active once its prologue is emitted (STACK_HOST_REG holds SP's host
+         // address as at its start). No run starts below stack_scan_end_ (analysed already).
+         stack_run stack_run_;
+diff --git a/src/emu/cpu/src/12l1r/float_marker.cpp b/src/emu/cpu/src/12l1r/float_marker.cpp
+index df2fd0a55..f0c7aab3e 100644
+--- a/src/emu/cpu/src/12l1r/float_marker.cpp
++++ b/src/emu/cpu/src/12l1r/float_marker.cpp
+@@ -26,6 +26,22 @@ namespace eka2l1::arm::r12l1 {
+         : big_block_(bblock) {
+     }
+ 
++    bool float_marker::in_use() const {
++        for (const host_register_info &info : single_infos_) {
++            if (info.scratch_ || info.dirty_) {
++                return true;
++            }
++        }
++
++        for (const host_register_info &info : double_simd_infos_) {
++            if (info.scratch_ || info.dirty_) {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
+     void float_marker::use(const common::armgen::arm_reg reg, const std::uint32_t use_flags) {
+         int reg_index = 0;
+         int consecutive = 1;
+diff --git a/src/emu/cpu/src/12l1r/reg_cache.cpp b/src/emu/cpu/src/12l1r/reg_cache.cpp
+index 12fc9184f..dd5bdfa73 100644
+--- a/src/emu/cpu/src/12l1r/reg_cache.cpp
++++ b/src/emu/cpu/src/12l1r/reg_cache.cpp
+@@ -23,6 +23,7 @@
+ 
+ #include <common/log.h>
+ 
++#include <algorithm>
+ #include <cstdlib>
+ 
+ namespace eka2l1::arm::r12l1 {
+@@ -81,6 +82,46 @@ namespace eka2l1::arm::r12l1 {
+         }
+     }
+ 
++    void reg_cache::emit_reconcile(const reg_cache &target) {
++        // Held here, but not in the same host register there: to the core state if dirty, and let go
++        for (int i = 0; i < 15; i++) {
++            const guest_register_info &info = guest_gpr_infos_[i];
++            if (!(info.curr_location_ & GUEST_REGISTER_LOC_HOST_REG)) {
++                continue;
++            }
++
++            const guest_register_info &want = target.guest_gpr_infos_[i];
++            if (!(want.curr_location_ & GUEST_REGISTER_LOC_HOST_REG) || (want.host_reg_ != info.host_reg_)) {
++                flush_gpr(static_cast<common::armgen::arm_reg>(common::armgen::R0 + i));
++            }
++        }
++
++        // Held there but not here (spilled on the way): loaded back into the host register, which no other guest
++        // register holds any more
++        for (int i = 0; i < 15; i++) {
++            const guest_register_info &want = target.guest_gpr_infos_[i];
++            if (!(want.curr_location_ & GUEST_REGISTER_LOC_HOST_REG)) {
++                continue;
++            }
++
++            guest_register_info &info = guest_gpr_infos_[i];
++            const common::armgen::arm_reg host = want.host_reg_;
++
++            if (!(info.curr_location_ & GUEST_REGISTER_LOC_HOST_REG)) {
++                big_block_->LDR(host, CORE_STATE_REG, get_offset_to_reg_in_core_state(i));
++
++                info.curr_location_ = GUEST_REGISTER_LOC_HOST_REG;
++                info.host_reg_ = host;
++                host_gpr_infos_[host].guest_mapped_reg_ = static_cast<common::armgen::arm_reg>(common::armgen::R0 + i);
++                host_gpr_infos_[host].dirty_ = false;
++            }
++
++            // The path that skipped may hold a value newer than the core state's in the register
++            host_gpr_infos_[host].dirty_ = host_gpr_infos_[host].dirty_ || target.host_gpr_infos_[host].dirty_;
++            info.last_use_ = std::max(info.last_use_, want.last_use_);
++        }
++    }
++
+     bool reg_cache::load_gpr_to_host(common::armgen::arm_reg dest_reg, common::armgen::arm_reg source_guest_reg) {
+         if ((dest_reg < common::armgen::R0) || (dest_reg >= common::armgen::R15)) {
+             LOG_ERROR(CPU_12L1R, "Invalid register to load from!");
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index 22bf586e7..3bf566050 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -26,6 +26,7 @@
+ #include <common/bytes.h>
+ 
+ #include <algorithm>
++#include <cstdlib>
+ 
+ namespace eka2l1::arm::r12l1 {
+     static void dashixiong_raise_exception_router(dashixiong_block *self, const exception_type exc,
+@@ -123,44 +124,117 @@ namespace eka2l1::arm::r12l1 {
+         , big_block_(bro)
+         , crr_block_(crr)
+         , reg_supplier_(bro)
+-        , float_marker_(bro) {
++        , float_marker_(bro)
++        , region_entry_cache_(bro)
++        , region_entry_floats_(bro) {
+     }
+ 
++    // EKA2L1_12L1R_ONE_CONDITION=1: a change of condition ends the block, as it did before blocks held stretches of
++    // several conditions (measurements)
++    static bool one_condition_per_block() {
++        static const bool one = []() {
++            const char *value = std::getenv("EKA2L1_12L1R_ONE_CONDITION");
++            return value && (value[0] == '1');
++        }();
++        return one;
++    }
++
++    // The guest instructions of a block form stretches of one condition each. A conditional stretch is skipped by a
++    // branch on the inverse condition (open_region); where it ends (another condition, or the same one after the
++    // stretch changed the flags), its path is brought back to the state of the path that skipped it (close_region),
++    // and the block goes on. A branch (force_end_last) ends the block on every path at that instruction, everything in
++    // the core state. Before, any change of condition ended the block: each conditional instruction cost a block's
++    // exit and entry, the guest registers stored and loaded again around it.
+     bool visit_session::condition_passed(common::cc_flags cc, const bool force_end_last) {
+-        if (force_end_last && (flag_ != common::CC_NV)) {
+-            reg_supplier_.flush_all();
+-            float_marker_.sync_state();
++        if (flag_ != common::CC_NV) {
++            const bool same_stretch = (cc == flag_) && !(cond_modified_ && (flag_ != common::CC_AL));
++            if (same_stretch && !force_end_last) {
++                return true;
++            }
+ 
+-            if (cpsr_ever_updated_)
+-                emit_cpsr_update_nzcvq();
++            // With VFP registers held (their state isn't brought together where stretches meet), the block ends here
++            if (!force_end_last && (one_condition_per_block() || float_marker_.in_use())) {
++                cond_failed_ = true;
++                return false;
++            }
+ 
+-            if (flag_ != common::CC_AL) {
+-                big_block_->emit_cycles_count_add(crr_block_->inst_count_ - last_inst_count_);
+-                big_block_->set_jump_target(end_target_);
++            close_region();
+ 
+-                last_inst_count_ = crr_block_->inst_count_;
++            if (force_end_last) {
++                reg_supplier_.flush_all();
++                float_marker_.sync_state();
++
++                if (cpsr_ever_updated_)
++                    emit_cpsr_update_nzcvq();
+             }
++        }
+ 
+-            flag_ = common::CC_NV;
++        open_region(cc);
++        return true;
++    }
++
++    void visit_session::open_region(common::cc_flags cc) {
++        flag_ = cc;
++        cond_modified_ = false;
++        region_exited_ = false;
++
++        if (cc == common::CC_AL) {
++            return;
+         }
+ 
+-        if (flag_ == common::CC_NV) {
+-            flag_ = cc;
++        // The skip branch tests the host flags: they must hold the guest's. (Should an access have left them, it saved
++        // them in CPSR_REG first.) Whether CPSR_REG holds them too may differ between the two paths by the stretch's
++        // end; close_region takes the less certain of the two, so they needn't be saved here.
++        if (host_flags_clobbered_)
++            emit_cpsr_restore_nzcvq();
+ 
+-            // Emit jump to next block if condition not satisfied.
+-            if (flag_ != common::CC_AL) {
+-                end_target_ = big_block_->B_CC(common::invert_cond(cc));
+-            }
++        region_entry_cache_ = reg_supplier_;
++        region_entry_floats_ = float_marker_;
++        region_entry_count_ = crr_block_->inst_count_;
++        region_entry_cpsr_updated_ = cpsr_ever_updated_;
+ 
+-            return true;
++        end_target_ = big_block_->B_CC(common::invert_cond(cc));
++    }
++
++    void visit_session::close_region() {
++        const common::cc_flags flag = flag_;
++        flag_ = common::CC_NV;
++
++        if ((flag == common::CC_AL) || (flag == common::CC_NV)) {
++            return;
+         }
+ 
+-        if ((cond_modified_ && (flag_ != common::CC_AL)) || (cc != flag_)) {
+-            cond_failed_ = true;
+-            return false;
++        const std::uint32_t region_count = crr_block_->inst_count_ - region_entry_count_;
++
++        if (!region_exited_) {
++            // The stretch's path, to the state of the path that skipped it: the guest's flags in the host flags, the
++            // VFP registers to the core state, the guest registers where they were at the stretch's start; and the
++            // stretch's instructions counted. CPSR_REG holds the guest's flags after the join only if it does on both
++            // paths.
++            if (host_flags_clobbered_)
++                emit_cpsr_restore_nzcvq();
++
++            float_marker_.sync_state();
++            reg_supplier_.emit_reconcile(region_entry_cache_);
++
++            if (region_count)
++                big_block_->emit_cycles_count_add(region_count);
++
++            cpsr_ever_updated_ = cpsr_ever_updated_ || region_entry_cpsr_updated_;
++        } else {
++            // The stretch's path left the block: only the path that skipped it goes on, in the state of the start
++            reg_supplier_ = region_entry_cache_;
++            float_marker_ = region_entry_floats_;
++            cpsr_ever_updated_ = region_entry_cpsr_updated_;
++            host_flags_clobbered_ = false;
+         }
+ 
+-        return true;
++        // The stretch's instructions are counted on its own path; what the block ran before it is still to count
++        last_inst_count_ += region_count;
++        big_block_->set_jump_target(end_target_);
++
++        // STACK_HOST_REG may be set on one path only: a stack run ends with the stretch
++        stack_run_active_ = false;
+     }
+ 
+     // Should we hardcode this??? Hmmm
+@@ -781,6 +855,7 @@ namespace eka2l1::arm::r12l1 {
+ 
+     void visit_session::emit_cpsr_restore_sel(const bool nzcvq) {
+         big_block_->_MSR(nzcvq, false, CPSR_REG);
++        host_flags_clobbered_ = false;
+     }
+ 
+     void visit_session::emit_pc_write_exchange(common::armgen::arm_reg reg) {
+@@ -1640,6 +1715,9 @@ namespace eka2l1::arm::r12l1 {
+ 
+         if (!next_overwrites_flags) {
+             emit_cpsr_restore_nzcvq();
++        } else {
++            // Should the next instruction be of another condition, its stretch puts them back first (open_region)
++            host_flags_clobbered_ = true;
+         }
+ 
+         bool block_cont = true;
+@@ -2038,6 +2116,8 @@ namespace eka2l1::arm::r12l1 {
+ 
+         block_link &link = crr_block_->get_or_add_link(addr);
+         link.needs_.push_back(big_block_->B());
++
++        region_exited_ = true;
+     }
+ 
+     void visit_session::emit_return_to_dispatch(const bool fast_hint, const bool cpsr_save) {
+@@ -2054,10 +2134,18 @@ namespace eka2l1::arm::r12l1 {
+         // Counting the instruction calling this also
+         big_block_->emit_cycles_count_add(crr_block_->inst_count_ - last_inst_count_ + 1);
+         big_block_->emit_return_to_dispatch(crr_block_, fast_hint);
++
++        region_exited_ = true;
+     }
+ 
+     void visit_session::finalize() {
+         big_block_->set_cc(common::CC_AL);
++
++        // A conditional stretch still open ends here: its path and the one that skipped it meet before the exit
++        const bool hard_req = (flag_ != common::CC_AL) && (flag_ != common::CC_NV);
++        const bool reachable = hard_req || !region_exited_;
++        close_region();
++
+         reg_supplier_.flush_all();
+ 
+         if (cpsr_ever_updated_)
+@@ -2067,11 +2155,10 @@ namespace eka2l1::arm::r12l1 {
+         float_marker_.sync_state();
+ 
+         const bool no_offered_link = (crr_block_->links_.empty());
+-        const bool hard_req = (flag_ != common::CC_AL) && (flag_ != common::CC_NV);
+ 
+-        if (hard_req) {
++        // What the path reaching the block's end ran and nothing counted yet
++        if (reachable && (crr_block_->inst_count_ > last_inst_count_)) {
+             big_block_->emit_cycles_count_add(crr_block_->inst_count_ - last_inst_count_);
+-            big_block_->set_jump_target(end_target_);
+         }
+ 
+         if (hard_req || no_offered_link) {

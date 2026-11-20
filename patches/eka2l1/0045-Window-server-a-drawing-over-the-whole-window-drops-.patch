@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Thu, 29 Oct 2026 21:24:24 -0400
+Subject: [PATCH] Window server: a drawing over the whole window drops what it
+ hides from the store
+
+Without redraw storing (EKA1), a window's drawing outside a redraw goes
+into non-redraw segments of its store, a new one every second. When one
+ages out, it and every older one are merged into a texture by replaying
+their commands (flatten_segments), so that a later server redraw can put
+the window back. A game that draws its frames into its window as one
+bitmap each fills a segment with a second of frames, and the merge replays
+all of them: on the FunKey, 17 blended draws of the game's whole frame,
+51 ms at once every second, about 5% of the time, and a frame twice as long
+as the others. And while a stored draw holds the frame bitmap's previous
+version, the bitmap cache uploads each new frame into a new texture, so a
+game whose picture changes keeps a second of frames' textures alive.
+
+A bitmap drawn without a mask over the whole window, under no clipping or
+clipping around the whole window, replaces every pixel in any replay of
+the store (blending is off, or doesn't read the target), so all that was
+stored before it is hidden. The store now drops it when such a drawing
+comes, before the bitmap cache looks at the bitmap. Bitmaps with an alpha
+channel are left out, as Symbian blends those.
+---
+ .../include/services/window/classes/gstore.h  |  4 +
+ .../include/services/window/classes/winuser.h |  4 +
+ .../services/src/window/classes/gstore.cpp    | 15 ++++
+ .../services/src/window/classes/winuser.cpp   | 87 +++++++++++++++++++
+ 4 files changed, 110 insertions(+)
+
+diff --git a/src/emu/services/include/services/window/classes/gstore.h b/src/emu/services/include/services/window/classes/gstore.h
+index 105e8648a..9b24ca555 100644
+--- a/src/emu/services/include/services/window/classes/gstore.h
++++ b/src/emu/services/include/services/window/classes/gstore.h
+@@ -226,6 +226,10 @@ namespace eka2l1::epoc {
+         // Returns true if this must cause an invalidation. With a flattener, expired segments and
+         // everything older are merged instead of dropped.
+         bool clean_old_nonredraw_segments(const segment_flattener &flatten = nullptr);
++
++        // Drops every segment but a redraw still being recorded, all hidden under a drawing that replaces every
++        // pixel of the window. Returns whether any went.
++        bool discard_hidden_segments();
+         void redraw_done();
+ 
+         gdi_store_command_segment *get_current_segment() const {
+diff --git a/src/emu/services/include/services/window/classes/winuser.h b/src/emu/services/include/services/window/classes/winuser.h
+index b554c1a8b..17d7ad23e 100644
+--- a/src/emu/services/include/services/window/classes/winuser.h
++++ b/src/emu/services/include/services/window/classes/winuser.h
+@@ -316,6 +316,10 @@ namespace eka2l1::epoc {
+         bool scroll(eka2l1::rect clip_space, const eka2l1::vec2 offset, eka2l1::rect source_rect) override;
+         std::uint64_t try_update(kernel::thread *drawer) override;
+ 
++        // Whether replaying this command puts a new value in every pixel of the window, whatever the store drew
++        // before it.
++        bool replaces_window_content(const gdi_store_command &command);
++
+         // ===================== OPCODE IMPLEMENTATIONS ===========================
+         void begin_redraw(service::ipc_context &context, ws_cmd &cmd);
+         void end_redraw(service::ipc_context &context, ws_cmd &cmd);
+diff --git a/src/emu/services/src/window/classes/gstore.cpp b/src/emu/services/src/window/classes/gstore.cpp
+index 09ddf8c26..d7f238366 100644
+--- a/src/emu/services/src/window/classes/gstore.cpp
++++ b/src/emu/services/src/window/classes/gstore.cpp
+@@ -28,6 +28,8 @@
+ #include <common/time.h>
+ #include <common/algorithm.h>
+ 
++#include <algorithm>
++
+ namespace eka2l1::epoc {
+     // NOTE: Must store objects then free ref with local font atlas.
+     gdi_store_command_segment::~gdi_store_command_segment() {
+@@ -207,6 +209,19 @@ namespace eka2l1::epoc {
+         current_segment_ = nullptr;
+     }
+ 
++    bool gdi_store_command_collection::discard_hidden_segments() {
++        const std::size_t count_before = segments_.size();
++        segments_.erase(std::remove_if(segments_.begin(), segments_.end(), [](const std::unique_ptr<gdi_store_command_segment> &segment) {
++            return segment->type_ != gdi_store_command_segment_pending_redraw;
++        }), segments_.end());
++
++        if (current_segment_ && (current_segment_->type_ != gdi_store_command_segment_pending_redraw)) {
++            current_segment_ = nullptr;
++        }
++
++        return segments_.size() != count_before;
++    }
++
+     gdi_command_builder::gdi_command_builder(drivers::graphics_driver *drv, drivers::graphics_command_builder &builder, bitmap_cache &bcache,
+         drivers::filter_option texture_filter, const eka2l1::vec2 &position, float scale_factor, const common::region &clip, bool premultiplied_target)
+         : driver_(drv)
+diff --git a/src/emu/services/src/window/classes/winuser.cpp b/src/emu/services/src/window/classes/winuser.cpp
+index 22623f886..4d78af552 100644
+--- a/src/emu/services/src/window/classes/winuser.cpp
++++ b/src/emu/services/src/window/classes/winuser.cpp
+@@ -1672,6 +1672,85 @@ namespace eka2l1::epoc {
+         ctx.complete(epoc::error_none);
+     }
+ 
++    static bool rect_covers(const eka2l1::rect &outer, const eka2l1::rect &inner) {
++        return (outer.size.x > 0) && (outer.size.y > 0) && (outer.top.x <= inner.top.x) && (outer.top.y <= inner.top.y)
++            && (outer.top.x + outer.size.x >= inner.top.x + inner.size.x) && (outer.top.y + outer.size.y >= inner.top.y + inner.size.y);
++    }
++
++    bool redraw_msg_canvas::replaces_window_content(const gdi_store_command &command) {
++        // A bitmap drawn without a mask: every replay of the store draws it with blending off, or with a blend that
++        // doesn't read the target (gdi_command_builder::build_command_draw_bitmap), so it replaces what is under it.
++        // Not a bitmap with an alpha channel, which Symbian blends.
++        if (command.opcode_ != gdi_store_command_draw_bitmap) {
++            return false;
++        }
++
++        const gdi_store_command_draw_bitmap_data &data = command.get_data_struct_const<gdi_store_command_draw_bitmap_data>();
++        if (!data.main_fbs_bitmap_ || data.mask_fbs_bitmap_ || (data.gdi_flags_ & GDI_STORE_COMMAND_BRUSH_PATTERN)) {
++            return false;
++        }
++
++        epoc::bitwise_bitmap *bmp = (data.gdi_flags_ & GDI_STORE_COMMAND_MAIN_RAW)
++            ? reinterpret_cast<epoc::bitwise_bitmap *>(data.main_fbs_bitmap_)
++            : reinterpret_cast<fbsbitmap *>(data.main_fbs_bitmap_)->final_clean()->bitmap_;
++        if (!bmp) {
++            return false;
++        }
++
++        epoc::display_mode mode = bmp->settings_.current_display_mode();
++        if (mode == epoc::display_mode::none) {
++            mode = bmp->settings_.initial_display_mode();
++        }
++
++        if (epoc::is_display_mode_alpha(mode)) {
++            return false;
++        }
++
++        // Over the whole window, at the size a replay gives an empty one (a blit whose source runs past the bitmap
++        // fills the rest of this rectangle white).
++        eka2l1::rect dest = data.dest_rect_;
++        if (dest.size.x == 0) {
++            dest.size.x = (data.source_rect_.size.x != 0) ? data.source_rect_.size.x : bmp->header_.size_pixels.x;
++        }
++
++        if (dest.size.y == 0) {
++            dest.size.y = (data.source_rect_.size.y != 0) ? data.source_rect_.size.y : bmp->header_.size_pixels.y;
++        }
++
++        const eka2l1::rect window_rect = bounding_rect();
++        if (!rect_covers(dest, window_rect)) {
++            return false;
++        }
++
++        // And with no clipping, or clipping around the whole window.
++        switch (last_clip_command_.opcode_) {
++        case gdi_store_command_invalid:
++        case gdi_store_command_disable_clip:
++            return true;
++
++        case gdi_store_command_set_clip_rect_single:
++            return rect_covers(last_clip_command_.get_data_struct_const<gdi_store_command_set_clip_rect_single_data>().clipping_rect_,
++                window_rect);
++
++        case gdi_store_command_set_clip_rect_multiple: {
++            const gdi_store_command_set_clip_rect_multiple_data &clip = last_clip_command_.get_data_struct_const<
++                gdi_store_command_set_clip_rect_multiple_data>();
++            common::region uncovered;
++            uncovered.add_rect(window_rect);
++            for (std::uint32_t i = 0; (i < clip.rect_count_) && !uncovered.empty(); i++) {
++                uncovered.eliminate(clip.rects_[i]);
++            }
++
++            return uncovered.empty();
++        }
++
++        default:
++            break;
++        }
++
++        return false;
++    }
++
+     void redraw_msg_canvas::add_draw_command(gdi_store_command &command) {
+         const std::lock_guard<std::mutex> guard(scr->screen_mutex);
+ 
+@@ -1682,6 +1761,14 @@ namespace eka2l1::epoc {
+ 
+             // Not in redraw? Try to cleanup non redraw segments to make ways
+             if (retains_pixels) {
++                // A drawing over the whole window hides all the store holds. It goes now, before the bitmap cache
++                // looks at the bitmap: a stored draw still holding the bitmap's previous version would make the
++                // cache upload into a new texture, and the store would replay every hidden draw when it merges its
++                // aged segments (a game that draws whole frames, about a second of them).
++                if (replaces_window_content(command)) {
++                    redraw_segments_.discard_hidden_segments();
++                }
++
+                 // Without a redraw store the client is never asked to repaint, so aged draws keep their pixels.
+                 redraw_segments_.clean_old_nonredraw_segments([this](const std::unique_ptr<gdi_store_command_segment> *segments,
+                     const std::size_t count) {

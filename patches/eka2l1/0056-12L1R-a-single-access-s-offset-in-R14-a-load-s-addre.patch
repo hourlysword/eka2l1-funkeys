@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Fri, 30 Oct 2026 16:01:10 -0400
+Subject: [PATCH] 12L1R: a single access's offset in R14, a load's address in
+ its target
+
+A guest load or store's TLB lookup took a host register of the cache's for
+the page's host offset, and an access with an offset took another for its
+address, spilling guest registers in busy loops. The offset now goes in
+ALWAYS_SCRATCH2 (R14), which nothing holds across an access: the slow path
+takes R14 only once the offset is of no use. A load's address goes into its
+target when the instruction writes it whole without reading it (it is neither
+the base nor the offset register), since the load overwrites it. LDM, STM and
+a stack run's start check that their words lie in one page first, then look
+the page up with the offset in R14 too; a stack run whose window starts at SP
+looks SP itself up, not a copy. EKA2L1_12L1R_ACCESS_REGS=0 takes registers of
+the cache's, as before.
+---
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |   6 +-
+ src/emu/cpu/src/12l1r/visit_session.cpp       | 109 +++++++++++++++---
+ 2 files changed, 96 insertions(+), 19 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index 318d89e8d..87006cfa1 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -148,8 +148,10 @@ namespace eka2l1::arm::r12l1 {
+         // ALWAYS_SCRATCH1 = base's TLB entry, less the returned offset (for the entry's loads to add); temp may be used
+         std::int32_t emit_tlb_entry_address(common::armgen::arm_reg base, common::armgen::arm_reg temp);
+ 
+-        // For a single access: the page's host offset in the returned register, the hit (EQ) or miss (NE) in the flags
+-        common::armgen::arm_reg emit_address_offset_lookup(common::armgen::arm_reg base, const bool for_read);
++        // For a single access: the page's host offset in the returned register (into, if given, otherwise one of the
++        // register cache's), the hit (EQ) or miss (NE) in the flags
++        common::armgen::arm_reg emit_address_offset_lookup(common::armgen::arm_reg base, const bool for_read,
++            const common::armgen::arm_reg into = common::armgen::INVALID_REG);
+ 
+         bool emit_memory_access_chain(common::armgen::arm_reg base, reg_list guest_list, bool add,
+             bool before, bool writeback, bool load, int reg_type = ACCESS_CHAIN_REG_TYPE_GPR);
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index 5b98efe0c..f3833f09b 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -162,6 +162,16 @@ namespace eka2l1::arm::r12l1 {
+         return enabled;
+     }
+ 
++    // EKA2L1_12L1R_ACCESS_REGS=0: a single access's address and host offset, and the host offset of LDM, STM and a
++    // stack run's start, in registers of the cache's, as before (measurements)
++    static bool access_regs_enabled() {
++        static const bool enabled = []() {
++            const char *value = std::getenv("EKA2L1_12L1R_ACCESS_REGS");
++            return !value || (value[0] != '0');
++        }();
++        return enabled;
++    }
++
+     namespace {
+         constexpr std::uint32_t reg_bit(const std::uint32_t reg) {
+             return 1u << reg;
+@@ -630,9 +640,10 @@ namespace eka2l1::arm::r12l1 {
+         return final_addr;
+     }
+ 
+-    common::armgen::arm_reg visit_session::emit_address_offset_lookup(common::armgen::arm_reg base, const bool for_read) {
++    common::armgen::arm_reg visit_session::emit_address_offset_lookup(common::armgen::arm_reg base, const bool for_read,
++        const common::armgen::arm_reg into) {
+         const std::uint32_t offset_to_load = (for_read) ? offsetof(tlb_entry, read_page) : offsetof(tlb_entry, write_page);
+-        common::armgen::arm_reg offset_reg = reg_supplier_.scratch();
++        common::armgen::arm_reg offset_reg = (into != common::armgen::INVALID_REG) ? into : reg_supplier_.scratch();
+ 
+         // The lookup of emit_address_lookup, for a single access: it leaves the page's host offset in a register, for
+         // the load or store to use as its register offset ([guest address, offset] is the host address), and the hit
+@@ -966,11 +977,18 @@ namespace eka2l1::arm::r12l1 {
+         const common::armgen::arm_reg sp_mapped = reg_supplier_.map(common::armgen::R13, 0);
+         reg_supplier_.spill_lock(common::armgen::R13);
+ 
+-        const common::armgen::arm_reg low = reg_supplier_.scratch();
+-        if (stack_run_.low_ >= 0) {
+-            big_block_->ADDI2R(low, sp_mapped, static_cast<std::uint32_t>(stack_run_.low_), ALWAYS_SCRATCH1);
+-        } else {
+-            big_block_->SUBI2R(low, sp_mapped, static_cast<std::uint32_t>(-stack_run_.low_), ALWAYS_SCRATCH1);
++        // The window's low end: SP itself when the run reaches no lower (with access_regs_enabled), otherwise a
++        // scratch register
++        const bool access_regs = access_regs_enabled();
++        const bool low_is_sp = access_regs && (stack_run_.low_ == 0);
++        const common::armgen::arm_reg low = low_is_sp ? sp_mapped : reg_supplier_.scratch();
++
++        if (!low_is_sp) {
++            if (stack_run_.low_ >= 0) {
++                big_block_->ADDI2R(low, sp_mapped, static_cast<std::uint32_t>(stack_run_.low_), ALWAYS_SCRATCH1);
++            } else {
++                big_block_->SUBI2R(low, sp_mapped, static_cast<std::uint32_t>(-stack_run_.low_), ALWAYS_SCRATCH1);
++            }
+         }
+ 
+         const std::uint32_t size = static_cast<std::uint32_t>(stack_run_.high_ - stack_run_.low_);
+@@ -980,7 +998,18 @@ namespace eka2l1::arm::r12l1 {
+         common::armgen::fixup_branch to_resolve_across;
+         common::armgen::arm_reg offset_reg = common::armgen::INVALID_REG;
+ 
+-        if (!test) {
++        if (!test && access_regs) {
++            // The window checked to lie in the low end's page first, then the lookup, which leaves the page's host
++            // offset in ALWAYS_SCRATCH2, the check's and free again: no register of the cache's taken for it
++            big_block_->UBFX(ALWAYS_SCRATCH2, low, 0, CPAGE_BITS);
++            big_block_->CMPI2R(ALWAYS_SCRATCH2, CPAGE_SIZE - size, ALWAYS_SCRATCH1);
++            to_resolve_across = big_block_->B_CC(common::CC_HI);
++
++            offset_reg = emit_address_offset_lookup(low, !stack_run_.any_store_, ALWAYS_SCRATCH2);
++            to_resolve = big_block_->B_CC(common::CC_NEQ);
++
++            big_block_->ADD(STACK_HOST_REG, sp_mapped, offset_reg);
++        } else if (!test) {
+             offset_reg = emit_address_offset_lookup(low, !stack_run_.any_store_);
+             to_resolve = big_block_->B_CC(common::CC_NEQ);
+ 
+@@ -1055,7 +1084,9 @@ namespace eka2l1::arm::r12l1 {
+             reg_supplier_.done_scratching_this(offset_reg);
+         }
+ 
+-        reg_supplier_.done_scratching_this(low);
++        if (!low_is_sp) {
++            reg_supplier_.done_scratching_this(low);
++        }
+     }
+ 
+     // One access of the run: a single load or store from STACK_HOST_REG, and SP's writeback if any
+@@ -1259,12 +1290,27 @@ namespace eka2l1::arm::r12l1 {
+             big_block_->SUBI2R(host, base_mapped, static_cast<std::uint32_t>(-low_offset), ALWAYS_SCRATCH1);
+         }
+ 
+-        const common::armgen::arm_reg offset_reg = emit_address_offset_lookup(host, load);
+-        const common::armgen::fixup_branch to_slow = big_block_->B_CC(common::CC_NEQ);
++        common::armgen::arm_reg offset_reg = common::armgen::INVALID_REG;
++        common::armgen::fixup_branch to_slow;
++        common::armgen::fixup_branch to_slow_across;
++
++        if (access_regs_enabled()) {
++            // The words checked to lie in the low end's page first, then the lookup, which leaves the page's host
++            // offset in ALWAYS_SCRATCH2, the check's and free again: no register of the cache's taken for it
++            big_block_->UBFX(ALWAYS_SCRATCH2, host, 0, CPAGE_BITS);
++            big_block_->CMPI2R(ALWAYS_SCRATCH2, CPAGE_SIZE - size, ALWAYS_SCRATCH1);
++            to_slow_across = big_block_->B_CC(common::CC_HI);
++
++            offset_reg = emit_address_offset_lookup(host, load, ALWAYS_SCRATCH2);
++            to_slow = big_block_->B_CC(common::CC_NEQ);
++        } else {
++            offset_reg = emit_address_offset_lookup(host, load);
++            to_slow = big_block_->B_CC(common::CC_NEQ);
+ 
+-        big_block_->UBFX(ALWAYS_SCRATCH2, host, 0, CPAGE_BITS);
+-        big_block_->CMPI2R(ALWAYS_SCRATCH2, CPAGE_SIZE - size, ALWAYS_SCRATCH1);
+-        const common::armgen::fixup_branch to_slow_across = big_block_->B_CC(common::CC_HI);
++            big_block_->UBFX(ALWAYS_SCRATCH2, host, 0, CPAGE_BITS);
++            big_block_->CMPI2R(ALWAYS_SCRATCH2, CPAGE_SIZE - size, ALWAYS_SCRATCH1);
++            to_slow_across = big_block_->B_CC(common::CC_HI);
++        }
+ 
+         big_block_->ADD(host, host, offset_reg);
+         reg_supplier_.done_scratching_this(offset_reg);
+@@ -1774,11 +1820,32 @@ namespace eka2l1::arm::r12l1 {
+ 
+         bool base_modified = false;
+ 
++        // A load's address can go into its target, which the load writes whole and nothing reads before (it is neither
++        // the base nor the offset register: reg_cache::write_only): no register taken from the cache for it, and none
++        // spilled to free one
++        const bool access_regs = access_regs_enabled();
++        const bool address_in_target = access_regs && read && !writeback && (base != common::armgen::R15)
++            && !is_target_host_reg && (target != common::armgen::R15) && (bit_count != 64)
++            && reg_supplier_.write_only(target);
++        bool target_locked = false;
++
+         if ((!writeback) && (base != common::armgen::R15)) {
+             // The address goes into a scratch register, the base register untouched. Without writeback the access is
+             // pre-indexed (a post-indexed one writes back), so the offset is added on the way: one instruction, not a
+             // copy and an add.
+-            common::armgen::arm_reg scratch_base = reg_supplier_.scratch();
++            common::armgen::arm_reg scratch_base = common::armgen::INVALID_REG;
++            if (address_in_target) {
++                scratch_base = reg_supplier_.map(target, ALLOCATE_FLAG_DIRTY);
++                if (scratch_base != common::armgen::INVALID_REG) {
++                    reg_supplier_.spill_lock(target);
++                    target_locked = true;
++                }
++            }
++
++            if (scratch_base == common::armgen::INVALID_REG) {
++                scratch_base = reg_supplier_.scratch();
++            }
++
+             emit_base_mod_to(scratch_base, base_mapped);
+ 
+             base_mapped = scratch_base;
+@@ -1807,7 +1874,12 @@ namespace eka2l1::arm::r12l1 {
+ 
+         // The page's host offset in a register, the hit or miss in the flags. The target mapping below emits no
+         // flag-setting code (loads, stores, moves), so the branch to the slow path still sees the lookup's compare.
+-        common::armgen::arm_reg host_offset_reg = emit_address_offset_lookup(base_mapped, read);
++        // The offset in ALWAYS_SCRATCH2, which nothing holds across an access (the slow path takes it, the offset no
++        // longer of use there), rather than in a register of the cache's
++        const bool offset_in_scratch2 = access_regs
++            && !(is_target_host_reg && ((target == ALWAYS_SCRATCH2) || (target_2 == ALWAYS_SCRATCH2)));
++        common::armgen::arm_reg host_offset_reg = emit_address_offset_lookup(base_mapped, read,
++            offset_in_scratch2 ? ALWAYS_SCRATCH2 : common::armgen::INVALID_REG);
+         if (host_offset_reg == common::armgen::INVALID_REG) {
+             LOG_ERROR(CPU_12L1R, "Failed to get host base address register");
+             return false;
+@@ -2082,7 +2154,10 @@ namespace eka2l1::arm::r12l1 {
+             reg_supplier_.done_scratching_this(base_backup);
+         }
+ 
+-        if ((((!writeback) && (base != common::armgen::R15))) || (base == common::armgen::R15)) {
++        if (target_locked) {
++            // The address was in the target, which holds the loaded value now
++            reg_supplier_.release_spill_lock(target);
++        } else if ((((!writeback) && (base != common::armgen::R15))) || (base == common::armgen::R15)) {
+             reg_supplier_.done_scratching_this(base_mapped);
+         }
+ 

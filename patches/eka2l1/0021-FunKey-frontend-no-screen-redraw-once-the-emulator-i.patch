@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Tue, 27 Oct 2026 10:47:05 -0400
+Subject: [PATCH] FunKey: frontend: no screen redraw once the emulator is
+ stopping
+
+About one stop in thirty crashed with a segmentation fault in the
+teardown: the system's destruction asked the window server for a last
+screen redraw, and the frontend's redraw callback called
+symsys->get_graphics_driver() while symsys was null (unique_ptr::reset
+clears the pointer before it destroys the object). Seen on the host
+build and under qemu-arm (pc in system::get_graphics_driver, called
+from emulator::draw, address 0).
+
+The callback now returns at once when the emulator is stopping or the
+system is gone; the graphics driver is aborted by then anyway.
+---
+ src/emu/funkey/src/state.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/emu/funkey/src/state.cpp b/src/emu/funkey/src/state.cpp
+index a872a5267..585916952 100755
+--- a/src/emu/funkey/src/state.cpp
++++ b/src/emu/funkey/src/state.cpp
+@@ -331,6 +331,12 @@ namespace eka2l1::funkey {
+                     return;
+                 }
+ 
++                // Stopping: the graphics driver is aborted, and the system's teardown can still ask for a redraw
++                // while symsys is null (unique_ptr::reset clears it before destroying the system).
++                if (state->should_emu_quit || !state->symsys) {
++                    return;
++                }
++
+                 // Wait for the previous present before queueing another frame, so input does not lag behind.
+                 state->graphics_driver->wait_for(&state->present_status);
+ 

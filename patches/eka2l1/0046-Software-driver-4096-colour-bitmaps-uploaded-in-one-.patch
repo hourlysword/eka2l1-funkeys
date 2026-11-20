@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Thu, 29 Oct 2026 21:24:25 -0400
+Subject: [PATCH] Software driver: 4096-colour bitmaps uploaded in one pass
+
+A 4096-colour bitmap's upload went through two conversions: the shared
+code repacks its 0x0RGB pixels into GL's RGBA4444 order, in a buffer of its
+own, and the texture then converts that into RGBA a pixel at a time,
+choosing the conversion again for every pixel. The software driver now
+takes these uploads itself and converts each pixel with one lookup in a
+4096-entry table, to the same colours. A game that draws its frames into
+such a bitmap uploads one for every frame that changes.
+
+Reading a texture back as 12-bit pixels (on EKA1 the window server copies
+the screen into the phone's screen buffer after every composite) divided
+each channel by 17; it now multiplies two channels at once by 241 and
+shifts, which gives the same nibble for every byte.
+---
+ .../graphics/backend/soft/graphics_soft.h     |  1 +
+ .../graphics/backend/soft/graphics_soft.cpp   | 64 +++++++++++++++++++
+ .../graphics/backend/soft/objects_soft.cpp    | 11 +++-
+ 3 files changed, 73 insertions(+), 3 deletions(-)
+
+diff --git a/src/emu/drivers/include/drivers/graphics/backend/soft/graphics_soft.h b/src/emu/drivers/include/drivers/graphics/backend/soft/graphics_soft.h
+index 3779ed212..f8af8925f 100755
+--- a/src/emu/drivers/include/drivers/graphics/backend/soft/graphics_soft.h
++++ b/src/emu/drivers/include/drivers/graphics/backend/soft/graphics_soft.h
+@@ -175,6 +175,7 @@ namespace eka2l1::drivers {
+         void set_point_size(command &cmd);
+         void display(command &cmd);
+         void present_bitmap(command &cmd);
++        void upload_bitmap(command &cmd);
+         void read_framebuffer(command &cmd);
+         void save_state();
+         void load_state();
+diff --git a/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp b/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
+index fc956ef82..76780e66e 100644
+--- a/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
++++ b/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
+@@ -25,6 +25,7 @@
+ #include <common/log.h>
+ #include <common/region.h>
+ 
++#include <array>
+ #include <cmath>
+ #include <cstring>
+ 
+@@ -1075,6 +1076,65 @@ namespace eka2l1::drivers {
+         finish(cmd.status_, 0);
+     }
+ 
++    void soft_graphics_driver::upload_bitmap(command &cmd) {
++        // A 4096-colour bitmap goes into the texture from Symbian's 0x0RGB pixels, a table lookup a pixel. The shared
++        // code repacks such a bitmap into GL's RGBA4444 order, in a buffer of its own, before the texture converts
++        // that: the same colours, in two passes.
++        std::uint8_t *data = reinterpret_cast<std::uint8_t *>(cmd.data_[1]);
++        const std::size_t size = static_cast<std::size_t>(cmd.data_[2]);
++        const std::size_t pixels_per_line = static_cast<std::size_t>(cmd.data_[5]);
++        eka2l1::vec2 offset;
++        eka2l1::vec2 dim;
++
++        unpack_u64_to_2u32(cmd.data_[3], offset.x, offset.y);
++        unpack_u64_to_2u32(cmd.data_[4], dim.x, dim.y);
++
++        bitmap *bmp = get_bitmap(static_cast<drivers::handle>(cmd.data_[0]));
++        soft_texture *tex = bmp ? reinterpret_cast<soft_texture *>(bmp->tex.get()) : nullptr;
++        if (!tex || (bmp->bpp != 12) || !data || !tex->has_pixels() || (dim.x <= 0) || (dim.y <= 0)) {
++            shared_graphics_driver::dispatch(cmd);
++            return;
++        }
++
++        // Rows of 16-bit pixels padded to 4 bytes, as the shared code reads them.
++        const std::size_t row_pixels = (pixels_per_line != 0) ? pixels_per_line : static_cast<std::size_t>(dim.x);
++        const std::size_t row_bytes = ((row_pixels * 2) + 3) & ~std::size_t(3);
++        const std::size_t source_end = (static_cast<std::size_t>(dim.y) - 1) * row_bytes + static_cast<std::size_t>(dim.x) * 2;
++        if (size && (source_end > size)) {
++            shared_graphics_driver::dispatch(cmd);
++            return;
++        }
++
++        static const std::array<std::uint32_t, 4096> colours = [] {
++            std::array<std::uint32_t, 4096> table{};
++            for (std::uint32_t v = 0; v < 4096; v++) {
++                table[v] = soft_pack(((v >> 8) & 0xF) * 17, ((v >> 4) & 0xF) * 17, (v & 0xF) * 17, 255);
++            }
++            return table;
++        }();
++
++        const int x_begin = common::max(0, -offset.x);
++        const int y_begin = common::max(0, -offset.y);
++        const int x_end = common::min(dim.x, tex->width() - offset.x);
++        const int y_end = common::min(dim.y, tex->height() - offset.y);
++
++        for (int y = y_begin; y < y_end; y++) {
++            const std::uint8_t *row = data + static_cast<std::size_t>(y) * row_bytes;
++            std::uint32_t *dest = tex->pixels() + static_cast<std::size_t>(offset.y + y) * tex->width() + offset.x;
++
++            for (int x = x_begin; x < x_end; x++) {
++                std::uint16_t pixel = 0;
++                std::memcpy(&pixel, row + static_cast<std::size_t>(x) * 2, 2);
++                dest[x] = colours[pixel & 0xFFF];
++            }
++        }
++
++        tex->set_channel_swizzle({ channel_swizzle::red, channel_swizzle::green, channel_swizzle::blue, channel_swizzle::alpha });
++
++        // The command owns its copy of the pixels (shared_graphics_driver::update_bitmap frees it the same way).
++        delete[] data;
++    }
++
+     void soft_graphics_driver::read_framebuffer(command &cmd) {
+         const drivers::handle h = cmd.data_[0];
+         soft_texture *source = nullptr;
+@@ -1209,6 +1269,10 @@ namespace eka2l1::drivers {
+             present_bitmap(cmd);
+             break;
+ 
++        case graphics_driver_update_bitmap:
++            upload_bitmap(cmd);
++            break;
++
+         case graphics_driver_draw_rectangle:
+             draw_rectangle(cmd);
+             break;
+diff --git a/src/emu/drivers/src/graphics/backend/soft/objects_soft.cpp b/src/emu/drivers/src/graphics/backend/soft/objects_soft.cpp
+index f106b836e..b52d6d168 100755
+--- a/src/emu/drivers/src/graphics/backend/soft/objects_soft.cpp
++++ b/src/emu/drivers/src/graphics/backend/soft/objects_soft.cpp
+@@ -505,10 +505,15 @@ namespace eka2l1::drivers {
+                         std::memcpy(row + static_cast<std::size_t>(x) * 2, &packed, 2);
+                     }
+                 } else {
+-                    for (int x = 0; x < size.x; x++) {
++                    // A byte divided by 17 is (c * 241) >> 12, and two channels 16 bits apart go through one
++                    // multiply without touching each other: red with blue, green with alpha.
++                    const int width = size.x;
++                    for (int x = 0; x < width; x++) {
+                         const std::uint32_t p = line[x];
+-                        const std::uint16_t packed = static_cast<std::uint16_t>(((soft_red(p) / 17) << 12) | ((soft_green(p) / 17) << 8)
+-                            | ((soft_blue(p) / 17) << 4) | (soft_alpha(p) / 17));
++                        const std::uint32_t red_blue = (p & 0x00FF00FFu) * 241u;
++                        const std::uint32_t green_alpha = ((p >> 8) & 0x00FF00FFu) * 241u;
++                        const std::uint16_t packed = static_cast<std::uint16_t>((((red_blue >> 12) & 0xF) << 12)
++                            | (((green_alpha >> 12) & 0xF) << 8) | ((red_blue >> 28) << 4) | (green_alpha >> 28));
+                         std::memcpy(row + static_cast<std::size_t>(x) * 2, &packed, 2);
+                     }
+                 }

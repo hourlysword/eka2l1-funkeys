@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Tue, 27 Oct 2026 08:08:52 -0400
+Subject: [PATCH] FunKey: frontend: stopping wakes the kernel's idle scheduler
+
+With every guest thread waiting, the OS thread sleeps in the kernel's
+scheduler until a guest thread is woken. A quit (the end of --seconds,
+SIGTERM, the power-off takeover) set the quit flag and aborted the
+graphics driver but never woke the scheduler, so the join on the OS
+thread could wait forever: a 4 second run hung at its end for hours.
+
+Stopping now calls kernel_system::stop_cores_idling() before the join,
+as the Qt frontend's kill_emulator() does. The event keeps the wake if
+the OS thread is not asleep yet, and reschedule() returns after one
+wake, so the OS thread gets back to its loop and sees the quit.
+---
+ src/emu/funkey/include/funkey/state.h |  6 ++++++
+ src/emu/funkey/src/state.cpp          | 15 +++++++++++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/src/emu/funkey/include/funkey/state.h b/src/emu/funkey/include/funkey/state.h
+index bb53424eb..7af9b0c76 100755
+--- a/src/emu/funkey/include/funkey/state.h
++++ b/src/emu/funkey/include/funkey/state.h
+@@ -142,6 +142,12 @@ namespace eka2l1::funkey {
+         void start_threads();
+         void stop_threads();
+ 
++        /**
++         * Wake the OS thread if it is asleep in the kernel's scheduler (every guest thread waiting), so that it goes
++         * back round its loop and sees a quit.
++         */
++        void wake_os_thread();
++
+         /**
+          * Stop the guest for a power-off: the OS thread ends (no guest code writes a file any more), the graphics
+          * driver is aborted; the system is left as it is (its teardown takes seconds). The game's files are stdio
+diff --git a/src/emu/funkey/src/state.cpp b/src/emu/funkey/src/state.cpp
+index 985f84976..4e6d8ef55 100755
+--- a/src/emu/funkey/src/state.cpp
++++ b/src/emu/funkey/src/state.cpp
+@@ -436,6 +436,17 @@ namespace eka2l1::funkey {
+         });
+     }
+ 
++    // With every guest thread waiting (on a timer, a request, a screen update), the OS thread sleeps in the kernel's
++    // scheduler until one of them is woken, and a quit goes unseen. Waking the scheduler sends the OS thread back
++    // round its loop, as the Qt frontend's kill does; the wake is kept if the OS thread is not asleep yet.
++    void emulator::wake_os_thread() {
++        kernel_system *kern = symsys ? symsys->get_kernel_system() : nullptr;
++
++        if (kern) {
++            kern->stop_cores_idling();
++        }
++    }
++
+     void emulator::stop_threads() {
+         should_emu_quit = true;
+ 
+@@ -445,6 +456,8 @@ namespace eka2l1::funkey {
+             graphics_driver->abort();
+         }
+ 
++        wake_os_thread();
++
+         if (os_thread.joinable()) {
+             os_thread.join();
+         }
+@@ -471,6 +484,8 @@ namespace eka2l1::funkey {
+             graphics_driver->abort();
+         }
+ 
++        wake_os_thread();
++
+         if (os_thread.joinable()) {
+             os_thread.join();
+         }

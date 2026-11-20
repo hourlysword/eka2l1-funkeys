@@ -1,0 +1,822 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Fri, 30 Oct 2026 03:20:55 -0400
+Subject: [PATCH] 12L1R: a differential test against the dyncom interpreter
+
+r12l1_difftest (EKA2L1_BUILD_12L1R_DIFFTEST, 32-bit ARM targets; runs under
+qemu-arm too) runs random programs on 12L1R and on dyncom over the same
+memory and compares what the guest can see afterwards: the registers, the
+flags and a 32 KB data window. On a divergence it prints the program, both
+states and the shortest diverging prefix.
+
+The ARM and Thumb instruction mixes come from dyncom's own differential test.
+Three program shapes are added for what the recompiler decides per block:
+code whose instructions change condition often, with compares among them;
+loops counted down to a branch back to their first instruction; and runs of
+stack accesses, some of them in loops.
+
+12L1R has no SBC, RSC, TEQ or CMN with an operand shifted by a register (they
+raise an undefined instruction exception); the generator leaves them out.
+---
+ src/emu/cpu/CMakeLists.txt                    |   8 +
+ .../cpu/src/12l1r/tests/r12l1_difftest.cpp    | 772 ++++++++++++++++++
+ 2 files changed, 780 insertions(+)
+ create mode 100755 src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
+
+diff --git a/src/emu/cpu/CMakeLists.txt b/src/emu/cpu/CMakeLists.txt
+index 005dd6644..96ae306ce 100644
+--- a/src/emu/cpu/CMakeLists.txt
++++ b/src/emu/cpu/CMakeLists.txt
+@@ -114,6 +114,14 @@ endif()
+ if (ARCHITECTURE_ARM32)
+     target_sources(cpu PRIVATE ${SOURCE_12L1R})
+     target_link_libraries(cpu PRIVATE Catch2)
++
++    # Differential test of the 12L1R recompiler against the dyncom interpreter (random programs, run on a 32-bit ARM
++    # host or under qemu-arm). Default OFF.
++    option(EKA2L1_BUILD_12L1R_DIFFTEST "Build the 12L1R recompiler's differential test against dyncom" OFF)
++    if (EKA2L1_BUILD_12L1R_DIFFTEST)
++        add_executable(r12l1_difftest src/12l1r/tests/r12l1_difftest.cpp)
++        target_link_libraries(r12l1_difftest PRIVATE cpu common)
++    endif()
+ elseif ((EKA2L1_IOS AND NOT EKA2L1_IOS_DYNARMIC) OR EKA2L1_CPU_DYNCOM_ONLY)
+     # iOS builds without EKA2L1_IOS_DYNARMIC run the dyncom interpreter only.
+     # This is the App Store / TestFlight configuration: no JIT code is
+diff --git a/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp b/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
+new file mode 100755
+index 000000000..b0f3e58ef
+--- /dev/null
++++ b/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
+@@ -0,0 +1,772 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++// Differential test of the 12L1R recompiler against the dyncom interpreter, for 32-bit ARM hosts (or qemu-arm).
++//
++// Random programs run on both cores over the same memory, and everything the guest can see afterwards (registers,
++// flags, the data window) must match. The generators of the ARM and Thumb instruction mixes come from dyncom's own
++// differential test (src/dyncom/tests/dyncom_difftest.cpp, which pits dyncom against dynarmic on x86 hosts); the
++// program shapes added here go after what the recompiler decides per block: conditional instructions of changing
++// conditions, loops whose last branch goes back to the block's start, and runs of stack accesses.
++//
++// Build: cmake -DEKA2L1_BUILD_12L1R_DIFFTEST=ON (a 32-bit ARM target). Run: r12l1_difftest [programs per suite] [seed]
++// [suite]; it exits non-zero on the first divergences, after printing the program, both states and the first
++// instruction whose prefix diverges. The recompiler's switches (EKA2L1_12L1R_*) apply as in the emulator.
++
++#include <cpu/12l1r/arm_12l1r.h>
++#include <cpu/12l1r/exclusive_monitor.h>
++#include <cpu/dyncom/arm_dyncom.h>
++
++#include <common/log.h>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <random>
++#include <string>
++#include <vector>
++
++using namespace eka2l1;
++using namespace eka2l1::arm;
++
++namespace {
++    constexpr std::size_t PAGE_BITS = 12;
++    constexpr std::uint32_t PAGE_MASK = (1u << PAGE_BITS) - 1;
++
++    constexpr std::uint32_t ARENA_MEM_SIZE = 0x40000; // 256 KB
++    constexpr std::uint32_t DATA_LO = 0x4000; // the data window: 32 KB, compared after each program
++    constexpr std::uint32_t DATA_HI = 0xC000;
++    constexpr std::uint32_t DATA_PTR = 0x8000; // where the pointer registers start (on a page edge)
++    constexpr std::uint32_t STACK_PTR = 0x6000; // SP of the stack programs
++    constexpr std::uint32_t CODE_LO = 0x10000;
++
++    struct rng {
++        std::mt19937 e;
++        explicit rng(std::uint32_t seed)
++            : e(seed) {
++        }
++        std::uint32_t u32() { return e(); }
++        std::uint32_t range(std::uint32_t n) { return e() % n; }
++        bool flip() { return e() & 1; }
++    };
++
++    void push32(std::vector<std::uint8_t> &v, std::uint32_t w) {
++        for (int i = 0; i < 4; i++) {
++            v.push_back(static_cast<std::uint8_t>(w >> (8 * i)));
++        }
++    }
++
++    void push16(std::vector<std::uint8_t> &v, std::uint16_t w) {
++        v.push_back(static_cast<std::uint8_t>(w));
++        v.push_back(static_cast<std::uint8_t>(w >> 8));
++    }
++
++    struct backend_env {
++        std::vector<std::uint8_t> mem;
++        std::unique_ptr<exclusive_monitor> monitor;
++        std::unique_ptr<core> cpu;
++        const char *name;
++        std::uint64_t exceptions = 0;
++        exception_type last_exception = exception_type_unk;
++        std::uint32_t last_exception_pc = 0;
++
++        backend_env()
++            : mem(ARENA_MEM_SIZE, 0) {
++        }
++    };
++
++    void wire_backend(backend_env &e) {
++        std::uint8_t *base = e.mem.data();
++        core *cp = e.cpu.get();
++
++        auto seed_tlb = [cp, base](std::uint32_t addr) {
++            const std::uint32_t page = addr & ~PAGE_MASK;
++            cp->set_tlb_page(page, base + page, prot_read_write_exec);
++        };
++
++        cp->read_code = [base, seed_tlb](const address a, std::uint32_t *r) -> bool {
++            if (a + 4 > ARENA_MEM_SIZE) return false;
++            std::memcpy(r, base + a, 4); seed_tlb(a); return true;
++        };
++        cp->read_8bit = [base, seed_tlb](const address a, std::uint8_t *r) -> bool {
++            if (a >= ARENA_MEM_SIZE) return false;
++            *r = base[a]; seed_tlb(a); return true;
++        };
++        cp->read_16bit = [base, seed_tlb](const address a, std::uint16_t *r) -> bool {
++            if (a + 2 > ARENA_MEM_SIZE) return false;
++            std::memcpy(r, base + a, 2); seed_tlb(a); return true;
++        };
++        cp->read_32bit = [base, seed_tlb](const address a, std::uint32_t *r) -> bool {
++            if (a + 4 > ARENA_MEM_SIZE) return false;
++            std::memcpy(r, base + a, 4); seed_tlb(a); return true;
++        };
++        cp->read_64bit = [base, seed_tlb](const address a, std::uint64_t *r) -> bool {
++            if (a + 8 > ARENA_MEM_SIZE) return false;
++            std::memcpy(r, base + a, 8); seed_tlb(a); return true;
++        };
++        cp->write_8bit = [base, seed_tlb](const address a, std::uint8_t *v) -> bool {
++            if (a >= ARENA_MEM_SIZE) return false;
++            base[a] = *v; seed_tlb(a); return true;
++        };
++        cp->write_16bit = [base, seed_tlb](const address a, std::uint16_t *v) -> bool {
++            if (a + 2 > ARENA_MEM_SIZE) return false;
++            std::memcpy(base + a, v, 2); seed_tlb(a); return true;
++        };
++        cp->write_32bit = [base, seed_tlb](const address a, std::uint32_t *v) -> bool {
++            if (a + 4 > ARENA_MEM_SIZE) return false;
++            std::memcpy(base + a, v, 4); seed_tlb(a); return true;
++        };
++        cp->write_64bit = [base, seed_tlb](const address a, std::uint64_t *v) -> bool {
++            if (a + 8 > ARENA_MEM_SIZE) return false;
++            std::memcpy(base + a, v, 8); seed_tlb(a); return true;
++        };
++
++        backend_env *ep = &e;
++        cp->exception_handler = [ep](exception_type t, const std::uint32_t pc) -> bool {
++            ep->exceptions++;
++            ep->last_exception = t;
++            ep->last_exception_pc = pc;
++            return false;
++        };
++        cp->system_call_handler = [](const std::uint32_t) {};
++    }
++
++    std::unique_ptr<backend_env> make_dyncom_env() {
++        auto e = std::make_unique<backend_env>();
++        e->name = "dyncom";
++        e->monitor = std::make_unique<r12l1::exclusive_monitor>(1);
++        e->cpu = std::make_unique<dyncom_core>(e->monitor.get(), PAGE_BITS);
++        wire_backend(*e);
++        return e;
++    }
++
++    std::unique_ptr<backend_env> make_r12l1_env() {
++        auto e = std::make_unique<backend_env>();
++        e->name = "12l1r";
++        e->monitor = std::make_unique<r12l1::exclusive_monitor>(1);
++        e->cpu = std::make_unique<r12l1_core>(e->monitor.get(), PAGE_BITS);
++        wire_backend(*e);
++        return e;
++    }
++
++    struct program {
++        std::vector<std::uint8_t> code;
++        std::uint32_t addr = CODE_LO;
++        bool thumb = false;
++        std::uint32_t init[16] = {};
++        std::uint32_t budget = 4096;
++        const char *kind = "arm";
++    };
++
++    struct full_state {
++        std::uint32_t reg[16];
++        std::uint32_t cpsr;
++    };
++
++    full_state capture(core &c) {
++        full_state s{};
++        for (int i = 0; i < 16; i++) s.reg[i] = c.get_reg(i);
++        s.cpsr = c.get_cpsr();
++        if (s.cpsr & 0x20) s.reg[15] &= ~1u;
++        return s;
++    }
++
++    void seed_data_window(std::vector<std::uint8_t> &mem, std::uint32_t seed) {
++        rng r(seed);
++        for (std::uint32_t a = DATA_LO; a < DATA_HI; a += 4) {
++            const std::uint32_t w = r.u32();
++            std::memcpy(mem.data() + a, &w, 4);
++        }
++    }
++
++    void install(backend_env &e, const program &p) {
++        std::memcpy(e.mem.data() + p.addr, p.code.data(), p.code.size());
++    }
++
++    full_state execute(backend_env &e, const program &p) {
++        for (int i = 0; i < 15; i++) e.cpu->set_reg(i, p.init[i]);
++        e.cpu->set_cpsr(p.thumb ? (0x10u | 0x20u) : 0x10u);
++        e.cpu->set_pc(p.addr | (p.thumb ? 1u : 0u));
++        e.cpu->run(p.budget);
++        return capture(*e.cpu);
++    }
++
++    bool states_equal(const full_state &a, const full_state &b) {
++        return (std::memcmp(a.reg, b.reg, sizeof(a.reg)) == 0) && (a.cpsr == b.cpsr);
++    }
++
++    void dump_full(const char *tag, const full_state &s) {
++        std::printf("  %-7s cpsr=%08X", tag, s.cpsr);
++        for (int i = 0; i < 16; i++) std::printf("%s r%d=%08X", (i % 8 == 0) ? "\n         " : "", i, s.reg[i]);
++        std::printf("\n");
++    }
++
++    // -------------------------------------------------------------------------------------------------------------
++    // Generators. Only well-defined encodings. ARM: r9 and r10 hold data pointers, r7 a small index; none of them is
++    // ever written but by base writeback (by at most 32 an access), so accesses stay in the data window. Programs may
++    // reserve more registers (a loop's counter, SP for the stack programs): never destinations then.
++
++    constexpr int A_PTR1 = 9;
++    constexpr int A_PTR2 = 10;
++    constexpr int A_OFF = 7;
++    constexpr std::uint32_t A_WRITABLE[] = { 0, 1, 2, 3, 4, 5, 6, 8, 11, 12, 13, 14 };
++    constexpr std::uint32_t A_WRITABLE_N = sizeof(A_WRITABLE) / sizeof(A_WRITABLE[0]);
++
++    std::uint32_t reserved_mask = 0; // registers the current program keeps out of every destination
++    std::uint32_t cond_percent = 25; // the share of instructions given a condition other than AL
++
++    std::uint32_t a_wreg(rng &r) {
++        for (;;) {
++            const std::uint32_t reg = A_WRITABLE[r.range(A_WRITABLE_N)];
++            if (!(reserved_mask & (1u << reg))) return reg;
++        }
++    }
++
++    std::uint32_t a_anyreg(rng &r) {
++        const std::uint32_t pick = r.range(A_WRITABLE_N + 3);
++        if (pick < A_WRITABLE_N) return A_WRITABLE[pick];
++        return (pick == A_WRITABLE_N) ? A_PTR1 : ((pick == A_WRITABLE_N + 1) ? A_PTR2 : A_OFF);
++    }
++
++    std::uint32_t a_cond(rng &r) { return (r.range(100) < cond_percent) ? r.range(14) : 0xEu; }
++
++    std::uint32_t gen_arm_data_processing(rng &r) {
++        std::uint32_t opcode = r.range(16);
++        std::uint32_t s = r.flip() ? 1u : 0u;
++        if (opcode >= 8 && opcode <= 11) s = 1;
++        const std::uint32_t rd = (opcode >= 8 && opcode <= 11) ? 0u : a_wreg(r);
++        const bool rn_sbz = (opcode == 13) || (opcode == 15);
++        const std::uint32_t rn = rn_sbz ? 0u : a_anyreg(r);
++
++        // 12L1R has no SBC, RSC, TEQ or CMN with an operand shifted by a register (they raise an undefined instruction
++        // exception): those get a shift by an immediate
++        const bool no_rsr = (opcode == 6) || (opcode == 7) || (opcode == 9) || (opcode == 11);
++
++        std::uint32_t i_bit = 0, operand2 = 0;
++        switch (r.range(no_rsr ? 2 : 3)) {
++        case 0:
++            i_bit = 1;
++            operand2 = (r.range(16) << 8) | r.range(256);
++            break;
++        case 1:
++            operand2 = (r.range(32) << 7) | (r.range(4) << 5) | a_anyreg(r);
++            break;
++        default:
++            operand2 = (a_anyreg(r) << 8) | (r.range(4) << 5) | (1u << 4) | a_anyreg(r);
++            break;
++        }
++        return (a_cond(r) << 28) | (i_bit << 25) | (opcode << 21) | (s << 20) | (rn << 16) | (rd << 12) | operand2;
++    }
++
++    std::uint32_t gen_arm_multiply(rng &r) {
++        const std::uint32_t rd = a_wreg(r);
++        std::uint32_t rm = a_anyreg(r);
++        if (rm == rd) rm = (rd == A_PTR1) ? A_PTR2 : A_PTR1;
++        const std::uint32_t rs = a_anyreg(r);
++        const std::uint32_t s = r.flip() ? 1u : 0u;
++        if (r.flip()) {
++            const std::uint32_t rn = a_anyreg(r);
++            return (a_cond(r) << 28) | (1u << 21) | (s << 20) | (rd << 16) | (rn << 12) | (rs << 8) | (9u << 4) | rm;
++        }
++        return (a_cond(r) << 28) | (s << 20) | (rd << 16) | (rs << 8) | (9u << 4) | rm;
++    }
++
++    std::uint32_t gen_arm_single_transfer(rng &r) {
++        const std::uint32_t p = r.flip() ? 1u : 0u;
++        const std::uint32_t u = r.flip() ? 1u : 0u;
++        const std::uint32_t b = r.flip() ? 1u : 0u;
++        const std::uint32_t l = r.flip() ? 1u : 0u;
++        const std::uint32_t w = p ? (r.flip() ? 1u : 0u) : 0u;
++        const std::uint32_t rn = r.flip() ? A_PTR1 : A_PTR2;
++        const std::uint32_t rt = a_wreg(r);
++
++        std::uint32_t i_bit = 0, offset = 0;
++        if (r.flip()) {
++            const bool writes_base = (w != 0) || (p == 0);
++            offset = (b && !writes_base) ? r.range(33) : (r.range(9) * 4);
++        } else {
++            i_bit = 1;
++            offset = (r.range(3) << 7) | A_OFF;
++        }
++        return (a_cond(r) << 28) | (1u << 26) | (i_bit << 25) | (p << 24) | (u << 23) | (b << 22) | (w << 21)
++            | (l << 20) | (rn << 16) | (rt << 12) | offset;
++    }
++
++    std::uint32_t gen_arm_halfword(rng &r) {
++        const std::uint32_t p = r.flip() ? 1u : 0u;
++        const std::uint32_t u = r.flip() ? 1u : 0u;
++        const std::uint32_t w = p ? (r.flip() ? 1u : 0u) : 0u;
++        const std::uint32_t rn = r.flip() ? A_PTR1 : A_PTR2;
++        const std::uint32_t rt = a_wreg(r);
++
++        std::uint32_t l, sbit, h;
++        if (r.flip()) {
++            l = 0; sbit = 0; h = 1;
++        } else {
++            l = 1;
++            switch (r.range(3)) {
++            case 0: sbit = 0; h = 1; break;
++            case 1: sbit = 1; h = 0; break;
++            default: sbit = 1; h = 1; break;
++            }
++        }
++
++        std::uint32_t i_bit, offset_field;
++        if (r.flip()) {
++            i_bit = 1;
++            const bool writes_base = (w != 0) || (p == 0);
++            const std::uint32_t off = writes_base ? (r.range(9) * 4) : (r.range(17) * 2);
++            offset_field = ((off & 0xF0u) << 4) | (off & 0x0Fu);
++        } else {
++            i_bit = 0;
++            offset_field = A_OFF;
++        }
++        return (a_cond(r) << 28) | (p << 24) | (u << 23) | (i_bit << 22) | (w << 21) | (l << 20) | (rn << 16)
++            | (rt << 12) | offset_field | (1u << 7) | (sbit << 6) | (h << 5) | (1u << 4);
++    }
++
++    std::uint32_t gen_arm_block_transfer(rng &r, bool straddle_page) {
++        const std::uint32_t p = r.flip() ? 1u : 0u;
++        const std::uint32_t u = r.flip() ? 1u : 0u;
++        const std::uint32_t w = r.flip() ? 1u : 0u;
++        const std::uint32_t l = r.flip() ? 1u : 0u;
++        const std::uint32_t rn = straddle_page ? A_PTR1 : A_PTR2;
++
++        std::uint32_t list = 0;
++        while (list == 0) {
++            for (std::uint32_t i = 0; i < A_WRITABLE_N; i++) {
++                if (r.flip() && !(l && (reserved_mask & (1u << A_WRITABLE[i])))) list |= 1u << A_WRITABLE[i];
++            }
++        }
++        return (a_cond(r) << 28) | (4u << 25) | (p << 24) | (u << 23) | (w << 21) | (l << 20) | (rn << 16) | list;
++    }
++
++    // A flag-setting compare (CMP, CMN, TST, TEQ) of random registers, for conditions to change often
++    std::uint32_t gen_arm_compare(rng &r) {
++        const std::uint32_t opcode = 8 + r.range(4);
++        if (r.flip()) {
++            return (a_cond(r) << 28) | (1u << 25) | (opcode << 21) | (1u << 20) | (a_anyreg(r) << 16)
++                | (r.range(16) << 8) | r.range(256);
++        }
++        return (a_cond(r) << 28) | (opcode << 21) | (1u << 20) | (a_anyreg(r) << 16) | (r.range(32) << 7)
++            | (r.range(4) << 5) | a_anyreg(r);
++    }
++
++    std::uint32_t gen_arm_inst(rng &r) {
++        switch (r.range(12)) {
++        case 0: case 1: case 2: case 3:
++            return gen_arm_data_processing(r);
++        case 4: case 5:
++            return gen_arm_single_transfer(r);
++        case 6:
++            return gen_arm_halfword(r);
++        case 7: case 8:
++            return gen_arm_block_transfer(r, r.flip());
++        case 9:
++            return gen_arm_compare(r);
++        default:
++            return gen_arm_multiply(r);
++        }
++    }
++
++    // Thumb: r5 is the data pointer and r6 a small index; neither is ever written.
++    constexpr int T_PTR = 5;
++    constexpr int T_OFF = 6;
++    constexpr std::uint32_t T_WRITABLE[] = { 0, 1, 2, 3, 4, 7 };
++    constexpr std::uint32_t T_WRITABLE_N = sizeof(T_WRITABLE) / sizeof(T_WRITABLE[0]);
++
++    std::uint32_t t_wreg(rng &r) { return T_WRITABLE[r.range(T_WRITABLE_N)]; }
++    std::uint32_t t_anyreg(rng &r) {
++        const std::uint32_t pick = r.range(T_WRITABLE_N + 2);
++        if (pick < T_WRITABLE_N) return T_WRITABLE[pick];
++        return (pick == T_WRITABLE_N) ? T_PTR : T_OFF;
++    }
++
++    std::uint16_t gen_thumb_inst(rng &r) {
++        switch (r.range(8)) {
++        case 0: {
++            const std::uint32_t op = r.range(3);
++            return static_cast<std::uint16_t>((op << 11) | (r.range(32) << 6) | (t_anyreg(r) << 3) | t_wreg(r));
++        }
++        case 1: {
++            const std::uint32_t i_bit = r.flip() ? 1u : 0u;
++            const std::uint32_t op = r.flip() ? 1u : 0u;
++            const std::uint32_t rn = i_bit ? r.range(8) : t_anyreg(r);
++            return static_cast<std::uint16_t>(0x1800u | (i_bit << 10) | (op << 9) | (rn << 6) | (t_anyreg(r) << 3)
++                | t_wreg(r));
++        }
++        case 2: {
++            const std::uint32_t op = r.range(4);
++            const std::uint32_t rd = (op == 1) ? t_anyreg(r) : t_wreg(r);
++            return static_cast<std::uint16_t>(0x2000u | (op << 11) | (rd << 8) | r.range(256));
++        }
++        case 3: {
++            const std::uint32_t op = r.range(16);
++            const std::uint32_t rd = (op == 8 || op == 10 || op == 11) ? t_anyreg(r) : t_wreg(r);
++            return static_cast<std::uint16_t>(0x4000u | (op << 6) | (t_anyreg(r) << 3) | rd);
++        }
++        case 4: {
++            const std::uint32_t op = r.range(3);
++            const std::uint32_t rd = 8 + r.range(5);
++            const std::uint32_t rm = t_anyreg(r);
++            return static_cast<std::uint16_t>(0x4400u | (op << 8) | (1u << 7) | (rm << 3) | (rd & 7));
++        }
++        case 5: {
++            const std::uint32_t op = r.range(8);
++            return static_cast<std::uint16_t>(0x5000u | (op << 9) | (T_OFF << 6) | (T_PTR << 3) | t_wreg(r));
++        }
++        case 6: {
++            const std::uint32_t b = r.flip() ? 1u : 0u;
++            const std::uint32_t l = r.flip() ? 1u : 0u;
++            const std::uint32_t off = b ? r.range(32) : r.range(24);
++            return static_cast<std::uint16_t>(0x6000u | (b << 12) | (l << 11) | (off << 6) | (T_PTR << 3)
++                | t_wreg(r));
++        }
++        default: {
++            const std::uint32_t l = r.flip() ? 1u : 0u;
++            return static_cast<std::uint16_t>(0x8000u | (l << 11) | (r.range(24) << 6) | (T_PTR << 3) | t_wreg(r));
++        }
++        }
++    }
++
++    void set_common_init(program &p, rng &r) {
++        for (int i = 0; i < 15; i++) p.init[i] = r.u32();
++        if (p.thumb) {
++            p.init[T_PTR] = DATA_PTR;
++            p.init[T_OFF] = r.range(16) * 4;
++        } else {
++            p.init[A_PTR1] = DATA_PTR;
++            p.init[A_PTR2] = DATA_PTR + 0x400;
++            p.init[A_OFF] = r.range(16) * 4;
++        }
++    }
++
++    constexpr std::uint32_t ARM_B_SELF = 0xEAFFFFFEu; // b .
++
++    // A branch from the instruction at from to to, of condition cond
++    std::uint32_t arm_branch(std::uint32_t cond, std::uint32_t from, std::uint32_t to) {
++        const std::int32_t offset = (static_cast<std::int32_t>(to) - static_cast<std::int32_t>(from) - 8) / 4;
++        return (cond << 28) | (0b101u << 25) | (static_cast<std::uint32_t>(offset) & 0xFFFFFFu);
++    }
++
++    std::uint32_t here(const program &p) {
++        return p.addr + static_cast<std::uint32_t>(p.code.size());
++    }
++
++    program gen_arm_program(rng &r, std::uint32_t length, std::uint32_t conds) {
++        program p;
++        p.kind = "arm";
++        reserved_mask = 0;
++        cond_percent = conds;
++        set_common_init(p, r);
++        for (std::uint32_t i = 0; i < length; i++) push32(p.code, gen_arm_inst(r));
++        push32(p.code, ARM_B_SELF);
++        p.budget = length * 4 + 64;
++        return p;
++    }
++
++    program gen_thumb_program(rng &r, std::uint32_t length) {
++        program p;
++        p.thumb = true;
++        p.kind = "thumb";
++        set_common_init(p, r);
++        for (std::uint32_t i = 0; i < length; i++) push16(p.code, gen_thumb_inst(r));
++        push16(p.code, 0xE7FEu); // b .
++        p.budget = length * 4 + 64;
++        return p;
++    }
++
++    // Loops: a counter register no instruction of the body writes, counted down to the loop's last branch, which goes
++    // back to the loop's first instruction: a block that branches to its own start. Some loops follow others, some
++    // bodies hold conditional instructions and compares, and the ways to count vary.
++    program gen_arm_loop_program(rng &r) {
++        program p;
++        p.kind = "arm-loop";
++        cond_percent = 10 + r.range(50);
++        set_common_init(p, r);
++
++        const std::uint32_t counter = 8;
++        reserved_mask = 1u << counter;
++        std::uint32_t total = 0;
++
++        const std::uint32_t loops = 1 + r.range(3);
++        for (std::uint32_t l = 0; l < loops; l++) {
++            const std::uint32_t lead = r.range(4);
++            for (std::uint32_t i = 0; i < lead; i++) push32(p.code, gen_arm_inst(r));
++
++            const std::uint32_t iterations = 1 + r.range(8);
++            push32(p.code, 0xE3A00000u | (counter << 12) | iterations); // mov counter, #iterations
++            const std::uint32_t start = here(p);
++
++            const std::uint32_t body = 1 + r.range(24);
++            for (std::uint32_t i = 0; i < body; i++) push32(p.code, gen_arm_inst(r));
++
++            switch (r.range(4)) {
++            case 0: // subs; bne
++                push32(p.code, 0xE2500001u | (counter << 16) | (counter << 12));
++                push32(p.code, arm_branch(0x1, here(p), start));
++                break;
++            case 1: // sub; cmp #0; bgt
++                push32(p.code, 0xE2400001u | (counter << 16) | (counter << 12));
++                push32(p.code, 0xE3500000u | (counter << 16));
++                push32(p.code, arm_branch(0xC, here(p), start));
++                break;
++            case 2: { // subs; then a data processing that leaves the flags alone; bne
++                push32(p.code, 0xE2500001u | (counter << 16) | (counter << 12));
++                std::uint32_t inst = gen_arm_data_processing(r);
++                while (((inst >> 21) & 0xF) >= 8 && ((inst >> 21) & 0xF) <= 11) inst = gen_arm_data_processing(r);
++                push32(p.code, inst & ~(1u << 20));
++                push32(p.code, arm_branch(0x1, here(p), start));
++                break;
++            }
++            default: // subs; bpl: one more time round
++                push32(p.code, 0xE2500001u | (counter << 16) | (counter << 12));
++                push32(p.code, arm_branch(0x5, here(p), start));
++                break;
++            }
++            total += (iterations + 1) * (body + 4) + lead + 1;
++        }
++
++        const std::uint32_t tail = r.range(4);
++        for (std::uint32_t i = 0; i < tail; i++) push32(p.code, gen_arm_inst(r));
++        push32(p.code, ARM_B_SELF);
++        p.budget = total * 2 + tail * 4 + 128;
++        return p;
++    }
++
++    // Stack accesses: SP in the data window, never written but by SP's own arithmetic; [sp, #imm] loads and stores,
++    // SP stepped by immediates and pushes and pops, among the usual mix (the recompiler's stack runs). Some in loops.
++    std::uint32_t gen_arm_stack_inst(rng &r) {
++        switch (r.range(8)) {
++        case 0: case 1: case 2: { // ldr/str/ldrb/strb rt, [sp, #imm]
++            const std::uint32_t l = r.flip() ? 1u : 0u;
++            const std::uint32_t b = (r.range(4) == 0) ? 1u : 0u;
++            const std::uint32_t off = b ? r.range(256) : r.range(64) * 4;
++            return (a_cond(r) << 28) | (1u << 26) | (1u << 24) | (1u << 23) | (b << 22) | (l << 20) | (13u << 16)
++                | (a_wreg(r) << 12) | off;
++        }
++        case 3: { // ldrh/strh rt, [sp, #imm]
++            const std::uint32_t l = r.flip() ? 1u : 0u;
++            const std::uint32_t off = r.range(64) * 2;
++            return (a_cond(r) << 28) | (1u << 24) | (1u << 23) | (1u << 22) | (l << 20) | (13u << 16)
++                | (a_wreg(r) << 12) | ((off & 0xF0u) << 4) | (off & 0xFu) | 0xB0u;
++        }
++        case 4: { // sub sp, sp, #imm / add sp, sp, #imm
++            const std::uint32_t imm = r.range(16) * 4;
++            return (a_cond(r) << 28) | (1u << 25) | ((r.flip() ? 0x2u : 0x4u) << 21) | (13u << 16) | (13u << 12)
++                | imm;
++        }
++        case 5: { // stmfd sp!, {list} or ldmfd sp!, {list}
++            std::uint32_t list = 0;
++            const bool load = r.flip();
++            while (list == 0) {
++                for (std::uint32_t i = 0; i < A_WRITABLE_N; i++) {
++                    const std::uint32_t reg = A_WRITABLE[i];
++                    if (r.range(3) == 0 && reg != 13 && !(load && (reserved_mask & (1u << reg)))) list |= 1u << reg;
++                }
++            }
++            return load ? ((a_cond(r) << 28) | 0x08BD0000u | list) : ((a_cond(r) << 28) | 0x092D0000u | list);
++        }
++        default:
++            return gen_arm_inst(r);
++        }
++    }
++
++    program gen_arm_stack_program(rng &r) {
++        program p;
++        p.kind = "arm-stack";
++        cond_percent = r.range(40);
++        set_common_init(p, r);
++        p.init[13] = STACK_PTR;
++
++        const bool loop = r.flip();
++        const std::uint32_t counter = 8;
++        reserved_mask = (1u << 13) | (loop ? (1u << counter) : 0u);
++
++        std::uint32_t start = 0, iterations = 1;
++        if (loop) {
++            iterations = 1 + r.range(6);
++            push32(p.code, 0xE3A00000u | (counter << 12) | iterations);
++            start = here(p);
++        }
++
++        // SP's own steps balance within the body, so that a loop leaves SP where it found it
++        const std::uint32_t body = 2 + r.range(30);
++        for (std::uint32_t i = 0; i < body; i++) {
++            std::uint32_t inst = gen_arm_stack_inst(r);
++            const bool sp_arith = ((inst >> 25) & 0x7) == 0x1 && ((inst >> 12) & 0xF) == 13;
++            const bool sp_block = ((inst >> 25) & 0x7) == 0x4 && ((inst >> 16) & 0xF) == 13;
++            if (loop && (sp_arith || sp_block)) {
++                inst = gen_arm_data_processing(r);
++            }
++            push32(p.code, inst);
++        }
++
++        if (loop) {
++            push32(p.code, 0xE2500001u | (counter << 16) | (counter << 12));
++            push32(p.code, arm_branch(0x1, here(p), start));
++        }
++        push32(p.code, ARM_B_SELF);
++        p.budget = (iterations + 1) * (body + 4) * 2 + 128;
++        return p;
++    }
++
++    // -------------------------------------------------------------------------------------------------------------
++
++    void report(const program &p, std::uint32_t seed, const full_state &sd, const full_state &sr,
++        const backend_env &dc, const backend_env &rc) {
++        std::printf("[DIVERGENCE] %s seed=%u addr=%08X budget=%u\n", p.kind, seed, p.addr, p.budget);
++        std::printf("  code:");
++        const std::uint32_t step = p.thumb ? 2 : 4;
++        for (std::size_t i = 0; i < p.code.size(); i += step) {
++            std::uint32_t inst = 0;
++            std::memcpy(&inst, p.code.data() + i, step);
++            std::printf("%s %0*X", (i % (8 * step) == 0) ? "\n   " : "", static_cast<int>(step * 2), inst);
++        }
++        std::printf("\n  init:");
++        for (int i = 0; i < 16; i++) std::printf("%s r%d=%08X", (i % 8 == 0) ? "\n   " : "", i, p.init[i]);
++        std::printf("\n");
++        dump_full("dyncom", sd);
++        dump_full("12l1r", sr);
++        int shown = 0;
++        for (std::uint32_t a = DATA_LO; a < DATA_HI && shown < 8; a += 4) {
++            std::uint32_t x = 0, y = 0;
++            std::memcpy(&x, dc.mem.data() + a, 4);
++            std::memcpy(&y, rc.mem.data() + a, 4);
++            if (x != y) {
++                std::printf("  mem[%08X] dyncom=%08X 12l1r=%08X\n", a, x, y);
++                shown++;
++            }
++        }
++    }
++
++    bool run_pair(backend_env &dc, backend_env &rc, const program &p, std::uint32_t seed, bool quiet = false) {
++        seed_data_window(dc.mem, seed);
++        seed_data_window(rc.mem, seed);
++        install(dc, p);
++        install(rc, p);
++        dc.cpu->clear_instruction_cache();
++        rc.cpu->clear_instruction_cache();
++        dc.exceptions = 0;
++        rc.exceptions = 0;
++
++        const full_state sd = execute(dc, p);
++        const full_state sr = execute(rc, p);
++
++        if (dc.exceptions || rc.exceptions) {
++            if (!quiet) {
++                auto inst_at = [&p](std::uint32_t pc) {
++                    std::uint32_t inst = 0;
++                    if ((pc >= p.addr) && (pc + 4 <= p.addr + p.code.size())) {
++                        std::memcpy(&inst, p.code.data() + (pc - p.addr), p.thumb ? 2 : 4);
++                    }
++                    return inst;
++                };
++                std::printf("[HARNESS] %s seed=%u: guest exception (dyncom %llu, type %d at %08X: %08X; 12l1r %llu, "
++                            "type %d at %08X: %08X)\n",
++                    p.kind, seed, static_cast<unsigned long long>(dc.exceptions), static_cast<int>(dc.last_exception),
++                    dc.last_exception_pc, inst_at(dc.last_exception_pc), static_cast<unsigned long long>(rc.exceptions),
++                    static_cast<int>(rc.last_exception), rc.last_exception_pc, inst_at(rc.last_exception_pc));
++            }
++            return false;
++        }
++
++        const bool mem_ok = std::memcmp(dc.mem.data() + DATA_LO, rc.mem.data() + DATA_LO, DATA_HI - DATA_LO) == 0;
++        if (!states_equal(sd, sr) || !mem_ok) {
++            if (!quiet) report(p, seed, sd, sr, dc, rc);
++            return false;
++        }
++        return true;
++    }
++
++    // The first instruction whose prefix of the program (then b .) already diverges
++    void reduce(backend_env &dc, backend_env &rc, const program &p, std::uint32_t seed) {
++        const std::uint32_t step = p.thumb ? 2u : 4u;
++        for (std::uint32_t n = step; n < p.code.size(); n += step) {
++            program q = p;
++            q.code.assign(p.code.begin(), p.code.begin() + n);
++            if (p.thumb) push16(q.code, 0xE7FEu);
++            else push32(q.code, ARM_B_SELF);
++            if (!run_pair(dc, rc, q, seed, true)) {
++                std::uint32_t inst = 0;
++                std::memcpy(&inst, p.code.data() + (n - step), step);
++                std::printf("  the prefix up to instruction %u (%0*X) diverges already\n", n / step - 1,
++                    static_cast<int>(step * 2), inst);
++                return;
++            }
++        }
++        std::printf("  no shorter prefix diverges\n");
++    }
++
++    std::uint32_t suite(const char *name, backend_env &dc, backend_env &rc, std::uint32_t base_seed,
++        std::uint32_t count) {
++        std::uint32_t failures = 0, harness = 0;
++        for (std::uint32_t i = 0; i < count && failures < 5; i++) {
++            const std::uint32_t seed = base_seed + i;
++            rng r(seed);
++            program p;
++            const std::string n = name;
++            if (n == "mixed") {
++                p = r.flip() ? gen_thumb_program(r, 4 + r.range(20)) : gen_arm_program(r, 4 + r.range(20), 25);
++            } else if (n == "conditions") {
++                p = gen_arm_program(r, 4 + r.range(40), 30 + r.range(60));
++            } else if (n == "loops") {
++                p = gen_arm_loop_program(r);
++            } else {
++                p = gen_arm_stack_program(r);
++            }
++            if (!run_pair(dc, rc, p, seed)) {
++                if (dc.exceptions || rc.exceptions) {
++                    harness++;
++                    continue;
++                }
++                reduce(dc, rc, p, seed);
++                failures++;
++            }
++        }
++        std::printf("%-10s %u programs from seed %u: %u diverged%s\n", name, count, base_seed, failures,
++            harness ? (" (" + std::to_string(harness) + " skipped: guest exceptions)").c_str() : "");
++        return failures;
++    }
++}
++
++int main(int argc, char **argv) {
++    const std::uint32_t count = (argc > 1) ? static_cast<std::uint32_t>(std::strtoul(argv[1], nullptr, 0)) : 2000;
++    const std::uint32_t seed = (argc > 2) ? static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 0)) : 1;
++    const std::string only = (argc > 3) ? argv[3] : "";
++
++    // Without a log every LOG_* in the cores dereferences a null filter list; muted, since the harness reports itself
++    log::setup_log(nullptr);
++    log::filterings->reset_all(spdlog::level::critical);
++
++    auto dc = make_dyncom_env();
++    auto rc = make_r12l1_env();
++
++    std::uint32_t failures = 0;
++    for (const char *name : { "mixed", "conditions", "loops", "stack" }) {
++        if (only.empty() || only == name) {
++            failures += suite(name, *dc, *rc, seed, count);
++        }
++    }
++
++    return failures ? 1 : 0;
++}

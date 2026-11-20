@@ -1,0 +1,491 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Thu, 29 Oct 2026 17:50:22 -0400
+Subject: [PATCH] FunKey frontend: the picture scaled straight into the
+ framebuffer
+
+The frontend drew the phone's screen, scaled, into the 240x240 swapchain,
+and the display then converted the swapchain into the framebuffer's RGB565:
+two passes over the picture, the swapchain written and read again at every
+frame. It now presents the screen bitmap itself (present_bitmap), and the
+display scales and converts it into the framebuffer page in one pass, a row
+at a time; a row that samples the same source row as the one above (240
+rows from the phone's 208) is a copy of it. The sampling is the software
+driver's own arithmetic, so the picture is the same to the byte.
+
+While scripted keys watch the screen, the frame they compare is still made
+at the swapchain's size; a rotated screen still goes through the
+swapchain; EKA2L1_PICTURE_PASS=two keeps the swapchain.
+---
+ src/emu/funkey/include/funkey/display.h |  30 +++++
+ src/emu/funkey/include/funkey/state.h   |  11 +-
+ src/emu/funkey/src/display.cpp          | 147 ++++++++++++++++++++++++
+ src/emu/funkey/src/state.cpp            | 114 ++++++++++++------
+ 4 files changed, 269 insertions(+), 33 deletions(-)
+
+diff --git a/src/emu/funkey/include/funkey/display.h b/src/emu/funkey/include/funkey/display.h
+index 9593f621f..2806ed012 100644
+--- a/src/emu/funkey/include/funkey/display.h
++++ b/src/emu/funkey/include/funkey/display.h
+@@ -20,6 +20,8 @@
+ 
+ #pragma once
+ 
++#include <common/vecx.h>
++
+ #include <atomic>
+ #include <cstdint>
+ #include <memory>
+@@ -28,6 +30,15 @@
+ #include <vector>
+ 
+ namespace eka2l1::funkey {
++    /**
++     * A picture of out_width x out_height RGBA pixels: `source` of an RGBA bitmap (rows top-down, `width` to a row)
++     * scaled into `dest`, the rest opaque black. Nearest sampling at the centre of each picture pixel, by the software
++     * driver's arithmetic, so the picture is the same to the byte as the swapchain it draws (and clears) with these
++     * rectangles.
++     */
++    void scale_picture(const std::uint32_t *rgba, const int width, const int height, const eka2l1::rect &source,
++        const eka2l1::rect &dest, std::uint32_t *out, const int out_width, const int out_height);
++
+     /**
+      * Where the software driver's frames go, and the menu's pictures (menu.h).
+      *
+@@ -40,10 +51,16 @@ namespace eka2l1::funkey {
+         std::vector<std::uint32_t> held_frame_;
+         int held_width_ = 0;
+         int held_height_ = 0;
++        std::vector<std::uint32_t> scaled_frame_;
+ 
+     protected:
+         // Called with the lock held.
+         virtual void write_frame(const std::uint32_t *rgba, const int width, const int height) = 0;
++
++        // A scaled picture (present_scaled), with the lock held. By default it is made at the screen's size and written
++        // as a frame; an output that can scales it straight into its own pixels.
++        virtual void write_scaled(const std::uint32_t *rgba, const int width, const int height, const eka2l1::rect &source,
++            const eka2l1::rect &dest);
+         virtual void write_picture(const std::uint16_t *rgb565) = 0;
+         virtual bool read_screen(std::uint16_t *rgb565) = 0;
+ 
+@@ -56,6 +73,13 @@ namespace eka2l1::funkey {
+          */
+         void present(const std::uint32_t *rgba, const int width, const int height);
+ 
++        /**
++         * Show `source` of an RGBA bitmap (rows top-down, `width` to a row) scaled into `dest` of the screen, the
++         * rest black, as scale_picture() makes it. Called on the graphics thread (the present_bitmap command).
++         */
++        void present_scaled(const std::uint32_t *rgba, const int width, const int height, const eka2l1::rect &source,
++            const eka2l1::rect &dest);
++
+         /**
+          * Hold the screen for the menu, or let it go. Holding waits for a frame being shown to be done.
+          */
+@@ -96,11 +120,17 @@ namespace eka2l1::funkey {
+         int current_page_;
+         bool pan_every_frame_;
+ 
++        // The scaled picture's source column for each screen column it covers, and one converted row.
++        std::vector<int> scale_columns_;
++        std::vector<std::uint8_t> scale_row_;
++
+         std::uint8_t *next_page(int &page);
+         void flip(const int page);
+ 
+     protected:
+         void write_frame(const std::uint32_t *rgba, const int width, const int height) override;
++        void write_scaled(const std::uint32_t *rgba, const int width, const int height, const eka2l1::rect &source,
++            const eka2l1::rect &dest) override;
+         void write_picture(const std::uint16_t *rgb565) override;
+         bool read_screen(std::uint16_t *rgb565) override;
+ 
+diff --git a/src/emu/funkey/include/funkey/state.h b/src/emu/funkey/include/funkey/state.h
+index 493670ab4..2cc31a3bf 100644
+--- a/src/emu/funkey/include/funkey/state.h
++++ b/src/emu/funkey/include/funkey/state.h
+@@ -149,6 +149,11 @@ namespace eka2l1::funkey {
+         int last_picture_rotation_ = 0;
+         bool last_picture_valid_ = false;
+ 
++        // The picture scaled by the display straight from the phone's screen (present_bitmap), not through the
++        // swapchain; and the frame the scripted keys compare, made from it on the graphics thread while they watch.
++        bool one_pass_picture_ = true;
++        std::vector<std::uint32_t> watch_frame_;
++
+         // Paused for the menu: the OS thread waits on pause_cv.
+         std::atomic<bool> emulation_paused{ false };
+         std::mutex pause_lock;
+@@ -195,7 +200,11 @@ namespace eka2l1::funkey {
+         void on_system_reset(system *the_sys);
+         void sync_runtime_files();
+         void register_draw_callback();
+-        void draw(drivers::graphics_command_builder &builder, epoc::screen *scr, const int window_width, const int window_height);
++        /**
++         * The frame's command list for a window_width x window_height display, ending with its present (status).
++         */
++        void draw(drivers::graphics_command_builder &builder, epoc::screen *scr, const int window_width, const int window_height,
++            int *status);
+ 
+         /**
+          * Launch an application by UID. False when no such application is registered.
+diff --git a/src/emu/funkey/src/display.cpp b/src/emu/funkey/src/display.cpp
+index 56082c606..538f79c5a 100644
+--- a/src/emu/funkey/src/display.cpp
++++ b/src/emu/funkey/src/display.cpp
+@@ -20,8 +20,10 @@
+ 
+ #include <funkey/display.h>
+ 
++#include <common/algorithm.h>
+ #include <common/log.h>
+ 
++#include <algorithm>
+ #include <cerrno>
+ #include <cstring>
+ 
+@@ -36,6 +38,68 @@
+ #include <stb/stb_image_write.h>
+ 
+ namespace eka2l1::funkey {
++    namespace {
++        // The source column (or row) a picture pixel samples: the nearest, at the pixel's centre, truncated and
++        // clamped, by the software driver's arithmetic (soft_graphics_driver::blit_unrotated).
++        int nearest_source(const int top, const int i, const float step, const int size) {
++            const float s = top + (static_cast<float>(i) + 0.5f) * step;
++            return common::clamp(0, size - 1, static_cast<int>(s));
++        }
++
++        // The part of an out_width x out_height picture the scaled source covers, and the steps through the source.
++        struct scaled_span {
++            int x0 = 0;
++            int x1 = 0;
++            int y0 = 0;
++            int y1 = 0;
++            float sx_step = 0.0f;
++            float sy_step = 0.0f;
++
++            bool empty() const {
++                return (x0 >= x1) || (y0 >= y1);
++            }
++        };
++
++        scaled_span span_of(const eka2l1::rect &source, const eka2l1::rect &dest, const int out_width, const int out_height) {
++            scaled_span span;
++            if ((source.size.x <= 0) || (source.size.y <= 0) || (dest.size.x <= 0) || (dest.size.y <= 0)) {
++                return span;
++            }
++
++            span.x0 = std::max(0, dest.top.x);
++            span.x1 = std::min(out_width, dest.top.x + dest.size.x);
++            span.y0 = std::max(0, dest.top.y);
++            span.y1 = std::min(out_height, dest.top.y + dest.size.y);
++            span.sx_step = static_cast<float>(source.size.x) / static_cast<float>(dest.size.x);
++            span.sy_step = static_cast<float>(source.size.y) / static_cast<float>(dest.size.y);
++            return span;
++        }
++    }
++
++    void scale_picture(const std::uint32_t *rgba, const int width, const int height, const eka2l1::rect &source,
++        const eka2l1::rect &dest, std::uint32_t *out, const int out_width, const int out_height) {
++        // Black as the swapchain is cleared to.
++        std::fill(out, out + static_cast<std::size_t>(out_width) * out_height, 0xFF000000u);
++
++        const scaled_span span = span_of(source, dest, out_width, out_height);
++        if (!rgba || span.empty()) {
++            return;
++        }
++
++        std::vector<int> columns(span.x1 - span.x0);
++        for (int x = span.x0; x < span.x1; x++) {
++            columns[x - span.x0] = nearest_source(source.top.x, x - dest.top.x, span.sx_step, width);
++        }
++
++        for (int y = span.y0; y < span.y1; y++) {
++            const std::uint32_t *line = rgba + static_cast<std::size_t>(nearest_source(source.top.y, y - dest.top.y, span.sy_step, height)) * width;
++            std::uint32_t *row = out + static_cast<std::size_t>(y) * out_width;
++            for (int x = span.x0; x < span.x1; x++) {
++                row[x] = line[columns[x - span.x0]];
++            }
++        }
++    }
++
+     // Any display -------------------------------------------------------------------------------------------------------------
+ 
+     void display_output::present(const std::uint32_t *rgba, const int width, const int height) {
+@@ -54,6 +118,31 @@ namespace eka2l1::funkey {
+         write_frame(rgba, width, height);
+     }
+ 
++    void display_output::present_scaled(const std::uint32_t *rgba, const int width, const int height, const eka2l1::rect &source,
++        const eka2l1::rect &dest) {
++        if (!rgba || (width <= 0) || (height <= 0)) {
++            return;
++        }
++
++        const std::lock_guard<std::mutex> guard(screen_lock_);
++        if (held_) {
++            held_width_ = this->width();
++            held_height_ = this->height();
++            held_frame_.resize(static_cast<std::size_t>(held_width_) * held_height_);
++            scale_picture(rgba, width, height, source, dest, held_frame_.data(), held_width_, held_height_);
++            return;
++        }
++
++        write_scaled(rgba, width, height, source, dest);
++    }
++
++    void display_output::write_scaled(const std::uint32_t *rgba, const int width, const int height, const eka2l1::rect &source,
++        const eka2l1::rect &dest) {
++        scaled_frame_.resize(static_cast<std::size_t>(this->width()) * this->height());
++        scale_picture(rgba, width, height, source, dest, scaled_frame_.data(), this->width(), this->height());
++        write_frame(scaled_frame_.data(), this->width(), this->height());
++    }
++
+     void display_output::hold(const bool held) {
+         const std::lock_guard<std::mutex> guard(screen_lock_);
+         held_ = held;
+@@ -247,6 +336,64 @@ namespace eka2l1::funkey {
+         flip(page);
+     }
+ 
++    // The picture scaled and converted into the page in one pass, a row at a time: each row is made in a buffer and
++    // copied to the page (the page is written in order and never read), and a row that samples the same source row
++    // as the one above (240 rows from the phone's 208) is the same copy again. The borders are black: zero in either
++    // pixel format, as the swapchain's black is once converted.
++    void fbdev_output::write_scaled(const std::uint32_t *rgba, const int width, const int height, const eka2l1::rect &source,
++        const eka2l1::rect &dest) {
++        if (!mapped_ || !rgba) {
++            return;
++        }
++
++        int page = 0;
++        std::uint8_t *dest_base = next_page(page);
++        const std::size_t row_bytes = static_cast<std::size_t>(width_) * bytes_per_pixel_;
++
++        const scaled_span span = span_of(source, dest, width_, height_);
++        scale_columns_.resize(span.empty() ? 0 : (span.x1 - span.x0));
++        for (std::size_t i = 0; i < scale_columns_.size(); i++) {
++            scale_columns_[i] = nearest_source(source.top.x, span.x0 + static_cast<int>(i) - dest.top.x, span.sx_step, width);
++        }
++
++        scale_row_.assign(row_bytes, 0);
++        int row_made_from = -1;
++
++        for (int y = 0; y < height_; y++) {
++            std::uint8_t *out = dest_base + static_cast<std::size_t>(y) * stride_;
++            if (span.empty() || (y < span.y0) || (y >= span.y1)) {
++                std::memset(out, 0, row_bytes);
++                continue;
++            }
++
++            const int source_row = nearest_source(source.top.y, y - dest.top.y, span.sy_step, height);
++            if (source_row != row_made_from) {
++                const std::uint32_t *line = rgba + static_cast<std::size_t>(source_row) * width;
++                const int count = static_cast<int>(scale_columns_.size());
++
++                if (bytes_per_pixel_ == 2) {
++                    std::uint16_t *d16 = reinterpret_cast<std::uint16_t *>(scale_row_.data()) + span.x0;
++                    for (int i = 0; i < count; i++) {
++                        const std::uint32_t p = line[scale_columns_[i]];
++                        d16[i] = static_cast<std::uint16_t>(((p & 0xF8u) << 8) | ((p & 0xFC00u) >> 5) | ((p & 0xF80000u) >> 19));
++                    }
++                } else {
++                    std::uint32_t *d32 = reinterpret_cast<std::uint32_t *>(scale_row_.data()) + span.x0;
++                    for (int i = 0; i < count; i++) {
++                        const std::uint32_t p = line[scale_columns_[i]];
++                        d32[i] = ((p & 0xFFu) << 16) | (p & 0xFF00u) | ((p >> 16) & 0xFFu);
++                    }
++                }
++
++                row_made_from = source_row;
++            }
++
++            std::memcpy(out, scale_row_.data(), row_bytes);
++        }
++
++        flip(page);
++    }
++
+     void fbdev_output::write_picture(const std::uint16_t *rgb565) {
+         if (!mapped_ || !rgb565) {
+             return;
+diff --git a/src/emu/funkey/src/state.cpp b/src/emu/funkey/src/state.cpp
+index bdcbcefa0..03c8ff10a 100644
+--- a/src/emu/funkey/src/state.cpp
++++ b/src/emu/funkey/src/state.cpp
+@@ -296,13 +296,16 @@ namespace eka2l1::funkey {
+         // EKA2L1_FRAME_MARKS: a marker line per frame for the armprof QEMU plugin (instructions per frame).
+         const bool frame_marks = std::getenv("EKA2L1_FRAME_MARKS") != nullptr;
+         const auto marks_start = std::chrono::steady_clock::now();
+-        graphics_driver->set_present_callback([this, frame_marks, marks_start](const std::uint32_t *rgba, const int width, const int height) {
+-            if (display) {
+-                display->present(rgba, width, height);
+-            }
+-
++        // EKA2L1_PICTURE_PASS=two: the picture drawn into the swapchain, which the display then converts.
++        const char *picture_pass = std::getenv("EKA2L1_PICTURE_PASS");
++        one_pass_picture_ = !picture_pass || (std::strcmp(picture_pass, "two") != 0);
++        LOG_INFO(FRONTEND_CMDLINE, "Picture: {}", one_pass_picture_ ? "scaled straight into the display"
++            : "through the swapchain");
++
++        // After each frame: its count, the scripted keys' copy, the frame marks.
++        auto frame_done = [this, frame_marks, marks_start](const std::uint32_t *rgba, const int width, const int height) {
+             const std::uint64_t frame = ++frames_presented;
+-            if (watch_screen.load(std::memory_order_relaxed)) {
++            if (rgba && watch_screen.load(std::memory_order_relaxed)) {
+                 const std::lock_guard<std::mutex> guard(screen.lock);
+                 screen.pixels.assign(rgba, rgba + static_cast<std::size_t>(width) * height);
+                 screen.width = width;
+@@ -319,6 +322,36 @@ namespace eka2l1::funkey {
+                     // Only a measurement aid.
+                 }
+             }
++        };
++
++        graphics_driver->set_present_callback([this, frame_done](const std::uint32_t *rgba, const int width, const int height) {
++            if (display) {
++                display->present(rgba, width, height);
++            }
++
++            frame_done(rgba, width, height);
++        });
++
++        // The phone's screen as the frame (draw: present_bitmap), scaled by the display straight into its pixels.
++        // While scripted keys watch the screen, through a frame of the swapchain's size, the copy they compare.
++        graphics_driver->set_present_bitmap_callback([this, frame_done](const std::uint32_t *rgba, const int width, const int height,
++            const eka2l1::rect &source, const eka2l1::rect &dest, const eka2l1::vec2 &picture) {
++            if (watch_screen.load(std::memory_order_relaxed)) {
++                watch_frame_.resize(static_cast<std::size_t>(picture.x) * picture.y);
++                scale_picture(rgba, width, height, source, dest, watch_frame_.data(), picture.x, picture.y);
++                if (display) {
++                    display->present(watch_frame_.data(), picture.x, picture.y);
++                }
++
++                frame_done(watch_frame_.data(), picture.x, picture.y);
++                return;
++            }
++
++            if (display) {
++                display->present_scaled(rgba, width, height, source, dest);
++            }
++
++            frame_done(nullptr, 0, 0);
+         });
+ 
+         symsys->set_graphics_driver(graphics_driver.get());
+@@ -357,10 +390,8 @@ namespace eka2l1::funkey {
+                 state->graphics_driver->wait_for(&state->present_status);
+ 
+                 drivers::graphics_command_builder builder;
+-                state->draw(builder, scr, state->display->width(), state->display->height());
+-
+                 state->present_status = -100;
+-                builder.present(&state->present_status);
++                state->draw(builder, scr, state->display->width(), state->display->height(), &state->present_status);
+ 
+                 drivers::command_list list = builder.retrieve_command_list();
+                 state->graphics_driver->submit_command_list(list);
+@@ -371,30 +402,19 @@ namespace eka2l1::funkey {
+         }
+     }
+ 
+-    void emulator::draw(drivers::graphics_command_builder &builder, epoc::screen *scr, const int window_width, const int window_height) {
++    void emulator::draw(drivers::graphics_command_builder &builder, epoc::screen *scr, const int window_width, const int window_height,
++        int *status) {
+         const eka2l1::vec2 swapchain_size(window_width, window_height);
+-        eka2l1::rect viewport;
+-        viewport.size = swapchain_size;
+-
+         builder.set_swapchain_size(swapchain_size);
+-        builder.backup_state();
+-        builder.bind_bitmap(0);
+ 
+-        builder.set_feature(drivers::graphics_feature::cull, false);
+-        builder.set_feature(drivers::graphics_feature::depth_test, false);
+-        builder.set_feature(drivers::graphics_feature::blend, false);
+-        builder.set_feature(drivers::graphics_feature::clipping, false);
+-        builder.set_feature(drivers::graphics_feature::stencil_test, false);
+-        builder.set_viewport(viewport);
++        // Where the phone's screen goes in the picture, and the part of its bitmap that goes there.
++        eka2l1::rect dest;
++        eka2l1::rect src;
+ 
+-        // The swapchain is cleared only when the picture leaves some of it uncovered and is not where the last one
+-        // was: the swapchain keeps its pixels between frames, so the borders are black already (a clear is a write
+-        // of the whole 240x240 at every frame).
+         if (scr) {
+             const epoc::config::screen_mode &mode = scr->current_mode();
+             const eka2l1::vec2 size = mode.size;
+ 
+-            eka2l1::rect src;
+             src.size = size;
+ 
+             int width = size.x;
+@@ -424,21 +444,50 @@ namespace eka2l1::funkey {
+             const int x = (swapchain_size.x - width) / 2;
+             const int y = (swapchain_size.y - height) / 2;
+ 
+-            // The phone's screen stays at its own size, and only this copy to the swapchain scales (the software
+-            // driver's row blit samples the nearest pixel cheaply). A native scale above 1, as the Qt and Android
+-            // frontends set for their GPUs, would have the window server draw everything into a larger bitmap: every
+-            // one of the game's draws a scaled one.
++            // The phone's screen stays at its own size, and only this copy to the display scales (the software
++            // driver's row blit samples the nearest pixel cheaply, and so does the display's one pass). A native
++            // scale above 1, as the Qt and Android frontends set for their GPUs, would have the window server draw
++            // everything into a larger bitmap: every one of the game's draws a scaled one.
+             scr->set_native_scale_factor(symsys->get_graphics_driver(), 1.0f, 1.0f);
+ 
+             scr->absolute_pos.x = x;
+             scr->absolute_pos.y = y;
+ 
+-            eka2l1::rect dest;
+             dest.top = eka2l1::vec2(x, y);
+             dest.size = eka2l1::vec2(width, height);
+ 
+-            const bool covers_all = (scr->ui_rotation == 0) && (x <= 0) && (y <= 0) && (width >= swapchain_size.x)
+-                && (height >= swapchain_size.y);
++            // The picture in one pass: the display scales the phone's screen straight into the framebuffer, with no
++            // swapchain to fill and then convert in between (EKA2L1_PICTURE_PASS=two keeps it; a rotated screen
++            // always goes through it).
++            if (one_pass_picture_ && (scr->ui_rotation == 0)) {
++                src.size *= scr->display_scale_factor;
++                builder.present_bitmap(scr->screen_texture, dest, src, status);
++
++                // The swapchain no longer holds the last picture: the next one drawn into it clears around itself.
++                last_picture_valid_ = false;
++                return;
++            }
++        }
++
++        eka2l1::rect viewport;
++        viewport.size = swapchain_size;
++
++        builder.backup_state();
++        builder.bind_bitmap(0);
++
++        builder.set_feature(drivers::graphics_feature::cull, false);
++        builder.set_feature(drivers::graphics_feature::depth_test, false);
++        builder.set_feature(drivers::graphics_feature::blend, false);
++        builder.set_feature(drivers::graphics_feature::clipping, false);
++        builder.set_feature(drivers::graphics_feature::stencil_test, false);
++        builder.set_viewport(viewport);
++
++        // The swapchain is cleared only when the picture leaves some of it uncovered and is not where the last one
++        // was: the swapchain keeps its pixels between frames, so the borders are black already (a clear is a write
++        // of the whole 240x240 at every frame).
++        if (scr) {
++            const bool covers_all = (scr->ui_rotation == 0) && (dest.top.x <= 0) && (dest.top.y <= 0)
++                && (dest.size.x >= swapchain_size.x) && (dest.size.y >= swapchain_size.y);
+             const bool same_place = last_picture_valid_ && (last_picture_.top == dest.top)
+                 && (last_picture_.size == dest.size) && (last_picture_rotation_ == scr->ui_rotation);
+ 
+@@ -469,6 +518,7 @@ namespace eka2l1::funkey {
+         }
+ 
+         builder.load_backup_state();
++        builder.present(status);
+     }
+ 
+     // Threads -------------------------------------------------------------------------------------------------------------------

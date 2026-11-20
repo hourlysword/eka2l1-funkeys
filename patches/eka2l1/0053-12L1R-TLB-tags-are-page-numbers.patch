@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Fri, 30 Oct 2026 03:22:38 -0400
+Subject: [PATCH] 12L1R: TLB tags are page numbers
+
+A TLB slot's tags held the page's address, so the recompiled code shifted the
+guest address into a scratch register and back (LSR, then a compare with LSL)
+to compare them. They now hold the page's number, compared with the guest
+address shifted in the compare itself: a guest access's lookup is seven host
+instructions, not eight. The empty tag (0xFFFFFFFF) is no page's number.
+---
+ src/emu/cpu/include/cpu/12l1r/tlb.h     | 57 ++++++++++---------------
+ src/emu/cpu/src/12l1r/block_gen.cpp     |  4 +-
+ src/emu/cpu/src/12l1r/visit_session.cpp | 16 +++----
+ 3 files changed, 31 insertions(+), 46 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/tlb.h b/src/emu/cpu/include/cpu/12l1r/tlb.h
+index af9cf97c3..9ec3c649f 100644
+--- a/src/emu/cpu/include/cpu/12l1r/tlb.h
++++ b/src/emu/cpu/include/cpu/12l1r/tlb.h
+@@ -27,23 +27,25 @@
+ #include <iterator>
+ 
+ namespace eka2l1::arm::r12l1 {
+-    // Tag for an empty slot or a missing permission. Zero would alias null-pointer accesses onto the
+-    // cached page; this never equals an aligned address, and its page is unreachable from user mode.
+-    static constexpr vaddress TLB_INVALID_ADDR = 0xFFFFFFFF;
++    // Tag for an empty slot or a missing permission: no page's number (they fit in 20 bits). Zero would alias
++    // null-pointer accesses onto the cached page.
++    static constexpr vaddress TLB_INVALID_PAGE = 0xFFFFFFFF;
+ 
++    // A slot's tags are the number of the page it holds (its address shifted right by the page bits), one for each
++    // permission, so that the recompiled code compares one with a guest address shifted in the compare itself.
+     struct tlb_entry {
+-        vaddress read_addr;
+-        vaddress write_addr;
+-        vaddress execute_addr;
++        vaddress read_page;
++        vaddress write_page;
++        vaddress execute_page;
+ 
+         // The host address of the page minus its guest address: a guest address in the page plus this is its host
+         // address (modulo the pointer width), so the recompiled code can use it as a load or store's register offset.
+         std::uintptr_t host_offset;
+ 
+         explicit tlb_entry()
+-            : read_addr(TLB_INVALID_ADDR)
+-            , write_addr(TLB_INVALID_ADDR)
+-            , execute_addr(TLB_INVALID_ADDR)
++            : read_page(TLB_INVALID_PAGE)
++            , write_page(TLB_INVALID_PAGE)
++            , execute_page(TLB_INVALID_PAGE)
+             , host_offset(0) {
+         }
+     };
+@@ -78,46 +80,31 @@ namespace eka2l1::arm::r12l1 {
+             tlb_entry &entry = entries[tlb_index];
+             entry.host_offset = reinterpret_cast<std::uintptr_t>(host - addr_mod) - static_cast<std::uintptr_t>(addr_normed);
+ 
+-            if (perm & prot_read) {
+-                entry.read_addr = addr_normed;
+-            } else {
+-                entry.read_addr = TLB_INVALID_ADDR;
+-            }
+-
+-            if (perm & prot_write) {
+-                entry.write_addr = addr_normed;
+-            } else {
+-                entry.write_addr = TLB_INVALID_ADDR;
+-            }
+-
+-            if (perm & prot_exec) {
+-                entry.execute_addr = addr_normed;
+-            } else {
+-                entry.execute_addr = TLB_INVALID_ADDR;
+-            }
++            const vaddress page = static_cast<vaddress>(page_index);
++            entry.read_page = (perm & prot_read) ? page : TLB_INVALID_PAGE;
++            entry.write_page = (perm & prot_write) ? page : TLB_INVALID_PAGE;
++            entry.execute_page = (perm & prot_exec) ? page : TLB_INVALID_PAGE;
+         }
+ 
+         void make_dirty(const vaddress addr) {
+-            const std::size_t page_index = addr >> page_bits;
+-            const std::size_t tlb_index = page_index & (TLB_ENTRY_COUNT - 1);
+-            const vaddress addr_normed = addr & ~page_mask;
++            const vaddress page = addr >> page_bits;
++            const std::size_t tlb_index = page & (TLB_ENTRY_COUNT - 1);
+ 
+             tlb_entry &entry = entries[tlb_index];
+ 
+-            if ((entry.read_addr == addr_normed) || (entry.write_addr == addr_normed) || (entry.execute_addr == addr_normed)) {
++            if ((entry.read_page == page) || (entry.write_page == page) || (entry.execute_page == page)) {
+                 entry = tlb_entry();
+             }
+         }
+ 
+         std::uint8_t *lookup(const vaddress addr) {
+-            const std::size_t page_index = addr >> page_bits;
+-            const std::size_t tlb_index = page_index & (TLB_ENTRY_COUNT - 1);
+-            const vaddress addr_normed = addr & ~page_mask;
++            const vaddress page = addr >> page_bits;
++            const std::size_t tlb_index = page & (TLB_ENTRY_COUNT - 1);
+ 
+             tlb_entry &entry = entries[tlb_index];
+ 
+-            // An empty slot's tags (TLB_INVALID_ADDR) equal no page address, so only a filled slot can match.
+-            if ((entry.read_addr == addr_normed) || (entry.write_addr == addr_normed) || (entry.execute_addr == addr_normed)) {
++            // An empty slot's tags (TLB_INVALID_PAGE) equal no page number, so only a filled slot can match.
++            if ((entry.read_page == page) || (entry.write_page == page) || (entry.execute_page == page)) {
+                 return reinterpret_cast<std::uint8_t *>(entry.host_offset + static_cast<std::uintptr_t>(addr));
+             }
+ 
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index 1498ab4de..aa128d924 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -345,9 +345,9 @@ namespace eka2l1::arm::r12l1 {
+         }
+ 
+         const tlb_entry &entry = entries[(addr >> 12) & TLB_ENTRY_MASK];
+-        const vaddress page = addr & ~0xFFFu;
++        const vaddress page = addr >> 12;
+ 
+-        if ((write ? entry.write_addr : entry.read_addr) != page) {
++        if ((write ? entry.write_page : entry.read_page) != page) {
+             return nullptr;
+         }
+ 
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index d483ba847..3d06b4582 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -268,7 +268,7 @@ namespace eka2l1::arm::r12l1 {
+         std::uint8_t **lookup_route) {
+         static_assert(sizeof(tlb_entry) == 16);
+ 
+-        const std::uint32_t offset_to_load = (for_read) ? offsetof(tlb_entry, read_addr) : offsetof(tlb_entry, write_addr);
++        const std::uint32_t offset_to_load = (for_read) ? offsetof(tlb_entry, read_page) : offsetof(tlb_entry, write_page);
+         common::armgen::arm_reg final_addr = reg_supplier_.scratch();
+ 
+         if (lookup_route) {
+@@ -278,12 +278,11 @@ namespace eka2l1::arm::r12l1 {
+         // The entry: the index is the page number's low bits.
+         const std::uint32_t entry_offset = static_cast<std::uint32_t>(emit_tlb_entry_address(base, final_addr));
+ 
+-        // The tag is the page's address, or TLB_INVALID_ADDR, which is no page's address: compared whole, an empty or
+-        // forbidding slot never matches, and a matching one always has its host page (the MMU fills only those), so
+-        // the host address needs no test of its own.
+-        big_block_->LSR(ALWAYS_SCRATCH2, base, CPAGE_BITS);
++        // The tag is the page's number, or TLB_INVALID_PAGE, which is no page's number: an empty or forbidding slot
++        // never matches, and a matching one always has its host page (the MMU fills only those), so the host address
++        // needs no test of its own. The guest address is shifted to its page number in the compare itself.
+         big_block_->LDR(final_addr, ALWAYS_SCRATCH1, entry_offset + offset_to_load);
+-        big_block_->CMP(final_addr, common::armgen::operand2(ALWAYS_SCRATCH2, common::armgen::ST_LSL, CPAGE_BITS));
++        big_block_->CMP(final_addr, common::armgen::operand2(base, common::armgen::ST_LSR, CPAGE_BITS));
+ 
+         // A hit: the guest address plus the page's host offset. A miss: 0, for the caller's slow path. No branches.
+         big_block_->set_cc(common::CC_EQ);
+@@ -297,7 +296,7 @@ namespace eka2l1::arm::r12l1 {
+     }
+ 
+     common::armgen::arm_reg visit_session::emit_address_offset_lookup(common::armgen::arm_reg base, const bool for_read) {
+-        const std::uint32_t offset_to_load = (for_read) ? offsetof(tlb_entry, read_addr) : offsetof(tlb_entry, write_addr);
++        const std::uint32_t offset_to_load = (for_read) ? offsetof(tlb_entry, read_page) : offsetof(tlb_entry, write_page);
+         common::armgen::arm_reg offset_reg = reg_supplier_.scratch();
+ 
+         // The lookup of emit_address_lookup, for a single access: it leaves the page's host offset in a register, for
+@@ -305,9 +304,8 @@ namespace eka2l1::arm::r12l1 {
+         // or miss in the flags: EQ a hit, NE a miss. The address isn't added and a miss isn't zeroed: two instructions
+         // fewer, and the caller branches on the compare itself.
+         const std::uint32_t entry_offset = static_cast<std::uint32_t>(emit_tlb_entry_address(base, offset_reg));
+-        big_block_->LSR(ALWAYS_SCRATCH2, base, CPAGE_BITS);
+         big_block_->LDR(offset_reg, ALWAYS_SCRATCH1, entry_offset + offset_to_load);
+-        big_block_->CMP(offset_reg, common::armgen::operand2(ALWAYS_SCRATCH2, common::armgen::ST_LSL, CPAGE_BITS));
++        big_block_->CMP(offset_reg, common::armgen::operand2(base, common::armgen::ST_LSR, CPAGE_BITS));
+         big_block_->set_cc(common::CC_EQ);
+         big_block_->LDR(offset_reg, ALWAYS_SCRATCH1, entry_offset + offsetof(tlb_entry, host_offset));
+         big_block_->set_cc(common::CC_AL);

@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Wed, 28 Oct 2026 20:41:24 -0400
+Subject: [PATCH] 12L1R: no flag restore between consecutive loads and stores
+
+A guest load or store restores the host flags from CPSR_REG after its
+lookup, whose compare overwrites them. When the next ARM instruction is a
+load or store too (LDR, STR and their byte, halfword and doubleword forms,
+LDM, STM), that restore is skipped: the next access reads no flags (it
+saves them only when an instruction has changed them, and none has) and
+overwrites them again, nothing emitted in between reads them, and if the
+block ends before it the next block starts by restoring them from
+CPSR_REG. Thumb code keeps the restore.
+---
+ src/emu/cpu/include/cpu/12l1r/block_gen.h |  4 +++
+ src/emu/cpu/src/12l1r/block_gen.cpp       | 34 +++++++++++++++++++++++
+ src/emu/cpu/src/12l1r/visit_session.cpp   | 11 +++++++-
+ 3 files changed, 48 insertions(+), 1 deletion(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/block_gen.h b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+index 622291d7a..8e76061ba 100644
+--- a/src/emu/cpu/include/cpu/12l1r/block_gen.h
++++ b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+@@ -151,5 +151,9 @@ namespace eka2l1::arm::r12l1 {
+ 
+         // The TLB's distance from the core state CORE_STATE_REG points at (both are the core's members)
+         std::int32_t tlb_offset_from_core_state() const;
++
++        // Whether the ARM instruction at addr is a load or store that emit_memory_access or emit_memory_access_chain
++        // translates (neither reads the host flags before its own compares overwrite them); false if unreadable
++        bool is_arm_memory_access(const vaddress addr);
+     };
+ }
+\ No newline at end of file
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index 1fd7efb1a..29f9ae43a 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -307,6 +307,40 @@ namespace eka2l1::arm::r12l1 {
+             - reinterpret_cast<const std::uint8_t *>(&parent_->jit_state_));
+     }
+ 
++    bool dashixiong_block::is_arm_memory_access(const vaddress addr) {
++        std::uint32_t inst = 0;
++        if (!parent_->read_code(addr, &inst)) {
++            return false;
++        }
++
++        if ((inst >> 28) == 0xF) {
++            // The unconditional space (PLD, BLX and the like)
++            return false;
++        }
++
++        switch ((inst >> 25) & 0b111) {
++        case 0b010:
++            // LDR, STR, LDRB, STRB with an immediate offset
++            return true;
++
++        case 0b011:
++            // The same with a register offset; bit 4 set is the media instructions
++            return (inst & (1 << 4)) == 0;
++
++        case 0b100:
++            // LDM, STM, PUSH, POP; not the ^ forms (user registers, or the CPSR restored with the PC)
++            return (inst & (1 << 22)) == 0;
++
++        case 0b000:
++            // LDRH, STRH, LDRSB, LDRSH, LDRD, STRD: bits 7 and 4 set and SH not 00 (00 is the multiplies, SWP and
++            // the exclusives)
++            return ((inst & 0x90) == 0x90) && ((inst & 0x60) != 0);
++
++        default:
++            return false;
++        }
++    }
++
+     void dashixiong_block::flush_range(const vaddress start, const vaddress end) {
+         cache_.flush_range(start, end);
+     }
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index c3c8e04a1..0996ab49c 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -955,7 +955,16 @@ namespace eka2l1::arm::r12l1 {
+             emit_base_mod();
+         }
+ 
+-        emit_cpsr_restore_nzcvq();
++        // The lookup's compare overwrote the host flags, which hold the guest's: they are put back from CPSR_REG.
++        // Unless the next instruction is a load or store too (in ARM code): it doesn't read them, only overwrites them
++        // again, and nothing emitted before it reads them; and should the block end before it, the next block starts
++        // by restoring them from CPSR_REG.
++        const bool next_overwrites_flags = !crr_block_->thumb_
++            && big_block_->is_arm_memory_access(crr_block_->current_address() + 4);
++
++        if (!next_overwrites_flags) {
++            emit_cpsr_restore_nzcvq();
++        }
+ 
+         bool block_cont = true;
+ 

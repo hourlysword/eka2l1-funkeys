@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Mon, 26 Oct 2026 23:14:50 -0400
+Subject: [PATCH] Drivers: the PCM DSP output stream for every build without
+ FFmpeg
+
+The PCM-only output stream written for iOS builds without FFmpeg serves
+any build without it (the FunKey S port builds none): the audio server
+streams and most games sound effects are PCM, and without a stream at
+all the client DLL dereferences null and the game dies.
+---
+ src/emu/drivers/src/audio/dsp.cpp | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/src/emu/drivers/src/audio/dsp.cpp b/src/emu/drivers/src/audio/dsp.cpp
+index 87a5d2da5..46cdec5c0 100644
+--- a/src/emu/drivers/src/audio/dsp.cpp
++++ b/src/emu/drivers/src/audio/dsp.cpp
+@@ -28,7 +28,9 @@
+ #endif
+ 
+ namespace eka2l1::drivers {
+-#if EKA2L1_PLATFORM(IOS) && !EKA2L1_HAS_FFMPEG
++// Without FFmpeg (iOS App Store builds, the FunKey S) the output stream plays PCM only: the audio server's
++// streams and the sound effects of most games are PCM, and the compressed formats need a decoder.
++#if !EKA2L1_HAS_FFMPEG
+     struct dsp_output_stream_pcm final : public dsp_output_stream_shared {
+         explicit dsp_output_stream_pcm(drivers::audio_driver *aud)
+             : dsp_output_stream_shared(aud) {
+@@ -62,7 +64,7 @@ namespace eka2l1::drivers {
+ 
+         bool format(const four_cc fmt) override {
+             if ((fmt != PCM16_FOUR_CC_CODE) && (fmt != PCM8_FOUR_CC_CODE)) {
+-                LOG_WARN(DRIVER_AUD, "iOS DSP output only supports PCM formats for now");
++                LOG_WARN(DRIVER_AUD, "DSP output without FFmpeg only supports PCM formats");
+                 return false;
+             }
+ 
+@@ -140,10 +142,8 @@ namespace eka2l1::drivers {
+         case dsp_stream_backend_ffmpeg:
+ #if EKA2L1_HAS_FFMPEG
+             return std::make_unique<dsp_output_stream_ffmpeg>(aud);
+-#elif EKA2L1_PLATFORM(IOS)
+-            return std::make_unique<dsp_output_stream_pcm>(aud);
+ #else
+-            break;
++            return std::make_unique<dsp_output_stream_pcm>(aud);
+ #endif
+ 
+         default:

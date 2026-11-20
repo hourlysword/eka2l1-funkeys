@@ -1,0 +1,307 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Fri, 30 Oct 2026 16:01:11 -0400
+Subject: [PATCH] 12L1R: the flags saved per way out, only where they are read
+
+A block's exit saved the guest's flags from the host flags into CPSR_REG
+whenever the block had set them, once before an ARM B or BL for both ways on:
+the next block's entry check overwrites the host flags, and the next block
+restores them from CPSR_REG. Each way out of a B or BL now saves them for its
+own target, the branch's in emit_direct_link and the next instruction's at
+the block's end, and only if the code there reads them before setting N, Z, C
+and V from a result: a stricter form of the scan after accesses, which
+follows unconditional branches and calls and looks up to 64 instructions on.
+CPSR_REG then keeps older N, Z, C and V, which nothing reads. A loop's branch
+back skips the save when the loop sets the flags before reading them, while
+its exit saves them. A block holding an instruction the register cache's
+decoder doesn't know saves as before: that instruction may have set Q or GE.
+EKA2L1_12L1R_EXIT_FLAGS=0 saves on every way out.
+
+The differential test's loops include ones that start with a compare, and
+code after them that starts with one too.
+---
+ src/emu/cpu/include/cpu/12l1r/block_gen.h     |  9 ++++
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |  8 ++++
+ src/emu/cpu/src/12l1r/block_gen.cpp           | 44 ++++++++++++++++---
+ .../cpu/src/12l1r/tests/r12l1_difftest.cpp    | 19 +++++++-
+ src/emu/cpu/src/12l1r/translate/branch.cpp    | 26 +++++++----
+ src/emu/cpu/src/12l1r/visit_session.cpp       | 29 ++++++++++--
+ 6 files changed, 116 insertions(+), 19 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/block_gen.h b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+index 98e726f81..c0a50202c 100644
+--- a/src/emu/cpu/include/cpu/12l1r/block_gen.h
++++ b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+@@ -164,6 +164,15 @@ namespace eka2l1::arm::r12l1 {
+         // EKA2L1_12L1R_FLAGS_SCAN=0: true only when the next instruction is an access (what was done before).
+         bool arm_flags_dead_after(const vaddress addr);
+ 
++        // Whether the ARM code at addr sets N, Z, C and V from a result alone before anything reads them, as
++        // arm_flags_dead_after's scan, but stricter: it follows unconditional branches and calls (the flags go on to
++        // their targets unread), and a jump through a register, a load of PC or a call to the kernel on the way gives
++        // false. The flags a block leaves for that code are dead.
++        bool arm_flags_set_before_read(const vaddress addr);
++
++        // Both scans, from the instruction at from; strict for arm_flags_set_before_read
++        bool arm_flags_scan(const vaddress from, const bool strict);
++
+         // The guest code word at addr, as the recompiler reads code; false if unreadable
+         bool read_code_word(const vaddress addr, std::uint32_t &word);
+ 
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index 87006cfa1..41cf4e751 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -99,6 +99,14 @@ namespace eka2l1::arm::r12l1 {
+         bool region_exited_ = false; ///< The stretch's own path has left the block (an exit was emitted in it)
+         bool host_flags_clobbered_ = false; ///< The host flags don't hold the guest's (an access left them for the next)
+ 
++        // An ARM B or BL leaves the flags' save to its ways out (condition_passed doesn't save them): each saves them
++        // only if its target reads them before setting them (exit_flags_live). An instruction of the block that the
++        // register cache's decoder doesn't know may have set Q or GE: the saves are kept then.
++        bool defer_exit_flags_ = false;
++        bool flags_beyond_nzcv_ = false;
++
++        bool exit_flags_live(const vaddress target);
++
+         // The guest instruction being translated, for the register cache (begin_instruction), and the block's ARM code
+         // as far as the look ahead has gone, decoded (index: words from the block's start)
+         instruction_regs instruction_regs_;
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index ad6fdba4a..215424cd9 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -441,10 +441,19 @@ namespace eka2l1::arm::r12l1 {
+             return is_arm_memory_access(addr + 4);
+         }
+ 
+-        static constexpr std::uint32_t SCAN_LIMIT = 24;
++        return arm_flags_scan(addr + 4, false);
++    }
++
++    bool dashixiong_block::arm_flags_set_before_read(const vaddress addr) {
++        return arm_flags_scan(addr, true);
++    }
++
++    bool dashixiong_block::arm_flags_scan(const vaddress from, const bool strict) {
++        // The strict scan looks further: a loop's flag-setting compare is often near its end
++        const std::uint32_t limit = strict ? 64 : 24;
+ 
+-        vaddress at = addr + 4;
+-        for (std::uint32_t i = 0; i < SCAN_LIMIT; i++, at += 4) {
++        vaddress at = from;
++        for (std::uint32_t i = 0; i < limit; i++, at += 4) {
+             std::uint32_t inst = 0;
+             if (!parent_->read_code(at, &inst)) {
+                 return false;
+@@ -455,16 +464,37 @@ namespace eka2l1::arm::r12l1 {
+                 return false;
+             }
+ 
+-            // Loads and stores read none (should one load PC, the block ends there and the next restores them)
++            // Loads and stores read none (should one load PC, the block ends there and the next restores them; for the
++            // strict scan, the flags go on to that next block)
+             if (is_arm_memory_access(at)) {
++                const bool block_transfer = ((inst >> 25) & 0b111) == 0b100;
++                const bool loads_pc = (inst & (1 << 20))
++                    && (block_transfer ? ((inst & (1 << 15)) != 0) : (((inst >> 12) & 0xF) == 15));
++
++                if (strict && loads_pc) {
++                    return false;
++                }
++
+                 continue;
+             }
+ 
+             const std::uint32_t op = (inst >> 25) & 0b111;
+ 
+-            // B, BL: the block ends, and the next block starts by restoring them from CPSR_REG. BX, BLX alike.
+-            if ((op == 0b101) || ((inst & 0x0FFFFFD0) == 0x012FFF10)) {
+-                return true;
++            // B, BL: the block ends, and the next block starts by restoring them from CPSR_REG. BX, BLX alike. For the
++            // strict scan, the flags go on unread to the target of a B or BL (under no condition, as here), where the
++            // scan goes on; a BX or BLX's is unknown.
++            if (op == 0b101) {
++                if (!strict) {
++                    return true;
++                }
++
++                const std::int32_t offset = static_cast<std::int32_t>(inst << 8) >> 6;
++                at = at + 8 + static_cast<std::uint32_t>(offset) - 4;
++                continue;
++            }
++
++            if ((inst & 0x0FFFFFD0) == 0x012FFF10) {
++                return !strict;
+             }
+ 
+             if ((op != 0b000) && (op != 0b001)) {
+diff --git a/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp b/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
+index c3a4f6f46..2fcad4fc3 100755
+--- a/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
++++ b/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
+@@ -381,6 +381,17 @@ namespace {
+             | (r.range(4) << 5) | a_anyreg(r);
+     }
+ 
++    // CMP or CMN under no condition: N, Z, C and V all set from the result, none read
++    std::uint32_t gen_arm_full_compare(rng &r) {
++        const std::uint32_t opcode = 10 + r.range(2);
++        if (r.flip()) {
++            return (0xEu << 28) | (1u << 25) | (opcode << 21) | (1u << 20) | (a_anyreg(r) << 16) | (r.range(16) << 8)
++                | r.range(256);
++        }
++        return (0xEu << 28) | (opcode << 21) | (1u << 20) | (a_anyreg(r) << 16) | (r.range(32) << 7) | (r.range(4) << 5)
++            | a_anyreg(r);
++    }
++
+     std::uint32_t gen_arm_inst(rng &r) {
+         switch (r.range(12)) {
+         case 0: case 1: case 2: case 3:
+@@ -527,6 +538,11 @@ namespace {
+             push32(p.code, 0xE3A00000u | (counter << 12) | iterations); // mov counter, #iterations
+             const std::uint32_t start = here(p);
+ 
++            // Half the loops start with a compare, and the code after them too: the flags the branch back leaves are
++            // then dead wherever it goes on, and the recompiler doesn't save them
++            const bool compare_first = r.flip();
++            if (compare_first) push32(p.code, gen_arm_full_compare(r));
++
+             const std::uint32_t body = 1 + r.range(24);
+             for (std::uint32_t i = 0; i < body; i++) push32(p.code, gen_arm_inst(r));
+ 
+@@ -553,7 +569,8 @@ namespace {
+                 push32(p.code, arm_branch(0x5, here(p), start));
+                 break;
+             }
+-            total += (iterations + 1) * (body + 4) + lead + 1;
++            if (compare_first) push32(p.code, gen_arm_full_compare(r));
++            total += (iterations + 1) * (body + 5) + lead + 2;
+         }
+ 
+         const std::uint32_t tail = r.range(4);
+diff --git a/src/emu/cpu/src/12l1r/translate/branch.cpp b/src/emu/cpu/src/12l1r/translate/branch.cpp
+index 8b918a31c..a9e5d5bd9 100644
+--- a/src/emu/cpu/src/12l1r/translate/branch.cpp
++++ b/src/emu/cpu/src/12l1r/translate/branch.cpp
+@@ -27,28 +27,37 @@
+ 
+ namespace eka2l1::arm::r12l1 {
+     bool arm_translate_visitor::arm_B(common::cc_flags cond, std::uint32_t imm24) {
+-        if (!condition_passed(cond, true)) {
+-            return false;
+-        }
+-
+         // Amount of move is in word unit, so shift two to left.
+         const std::int32_t move_amount = static_cast<std::int32_t>(common::sign_extended<26, std::uint32_t>(imm24 << 2));
+         const vaddress addr_to_jump = crr_block_->current_address() + move_amount + 8;
+ 
++        // The flags are saved by each way out for its own target (emit_direct_link; the next instruction's in finalize)
++        defer_exit_flags_ = true;
++
++        if (!condition_passed(cond, true)) {
++            defer_exit_flags_ = false;
++            return false;
++        }
++
+         emit_direct_link(addr_to_jump);
++        defer_exit_flags_ = false;
+ 
+         return false;
+     }
+ 
+     bool arm_translate_visitor::arm_BL(common::cc_flags cond, std::uint32_t imm24) {
+-        if (!condition_passed(cond, true)) {
+-            return false;
+-        }
+-
+         // Amount of move is in word unit, so shift two to left.
+         const std::int32_t move_amount = static_cast<std::int32_t>(common::sign_extended<26, std::uint32_t>(imm24 << 2));
+ 
+         const vaddress addr_to_jump = crr_block_->current_address() + move_amount + 8;
++
++        // As for B: the flags are saved by each way out for its own target
++        defer_exit_flags_ = true;
++
++        if (!condition_passed(cond, true)) {
++            defer_exit_flags_ = false;
++            return false;
++        }
+         const vaddress next_instr_addr = crr_block_->current_address() + 4 + (crr_block_->thumb_ ? 1 : 0);
+ 
+         common::armgen::arm_reg lr_reg_mapped = reg_supplier_.map(common::armgen::R14,
+@@ -56,6 +65,7 @@ namespace eka2l1::arm::r12l1 {
+ 
+         big_block_->MOVI2R(lr_reg_mapped, next_instr_addr);
+         emit_direct_link(addr_to_jump);
++        defer_exit_flags_ = false;
+ 
+         return false;
+     }
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index f3833f09b..89ee9772f 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -420,6 +420,11 @@ namespace eka2l1::arm::r12l1 {
+ 
+         const arm_reg_usage current = decode_arm_reg_usage(inst);
+ 
++        // An instruction the decoder doesn't know may set Q or GE (the known ones set N, Z, C and V at most)
++        if (!current.known) {
++            flags_beyond_nzcv_ = true;
++        }
++
+         // The registers it writes whole without reading them: their old values needn't be loaded
+         if (current.known && write_only_enabled()) {
+             now.write_only = current.writes & ~current.reads;
+@@ -509,8 +514,11 @@ namespace eka2l1::arm::r12l1 {
+                 reg_supplier_.flush_all();
+                 float_marker_.sync_state();
+ 
+-                if (cpsr_ever_updated_)
++                // An ARM B or BL's ways out save the flags themselves, each for its own target (emit_direct_link,
++                // finalize): a loop's branch back needn't when the loop sets them before reading them, its exit may
++                if (cpsr_ever_updated_ && !defer_exit_flags_) {
+                     emit_cpsr_update_nzcvq();
++                }
+             }
+         }
+ 
+@@ -2522,12 +2530,25 @@ namespace eka2l1::arm::r12l1 {
+ #endif
+     }
+ 
++    // Whether a way out to target must save the flags into CPSR_REG: not when the ARM code there sets N, Z, C and V
++    // before reading them (dashixiong_block::arm_flags_set_before_read) and nothing in this block may have changed Q or
++    // GE; CPSR_REG then keeps older N, Z, C and V, which nothing reads. EKA2L1_12L1R_EXIT_FLAGS=0: always.
++    bool visit_session::exit_flags_live(const vaddress target) {
++        static const bool skip_dead = []() {
++            const char *value = std::getenv("EKA2L1_12L1R_EXIT_FLAGS");
++            return !value || (value[0] != '0');
++        }();
++
++        return !skip_dead || crr_block_->thumb_ || flags_beyond_nzcv_ || !big_block_->arm_flags_set_before_read(target);
++    }
++
+     void visit_session::emit_direct_link(const vaddress addr, const bool cpsr_save) {
+         // Flush all registers in this
+         reg_supplier_.flush_all();
+         float_marker_.sync_state();
+ 
+-        if (cpsr_ever_updated_) {
++        // An ARM B or BL's way out to addr saves the flags only if the code there reads them first
++        if (cpsr_ever_updated_ && (!defer_exit_flags_ || exit_flags_live(addr))) {
+             emit_cpsr_update_nzcvq();
+         }
+ 
+@@ -2574,7 +2595,9 @@ namespace eka2l1::arm::r12l1 {
+ 
+         reg_supplier_.flush_all();
+ 
+-        if (cpsr_ever_updated_)
++        // The way out at the block's end goes on at the next instruction (in ARM code, as the block's): the flags are
++        // saved for it if it reads them first. Not at all if nothing reaches the end.
++        if (cpsr_ever_updated_ && reachable && exit_flags_live(crr_block_->current_address()))
+             emit_cpsr_update_nzcvq();
+ 
+         emit_fpscr_save();

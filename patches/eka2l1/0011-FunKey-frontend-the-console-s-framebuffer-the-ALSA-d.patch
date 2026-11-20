@@ -1,0 +1,342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Tue, 27 Oct 2026 01:20:41 -0400
+Subject: [PATCH] FunKey: frontend: the console's framebuffer, the ALSA driver
+
+- Framebuffer output after my other FunKey S projects' findings on the
+  console: only the pages used are mapped and touched (the FunKey's
+  fbtft reports more memory and virtual height than it backs, and an
+  access past the backed frame is a bus error); two pages only when the
+  device really pans to the first; on a FunKey each frame is handed to
+  the driver with a pan even with one page, so that it sends the frame
+  once instead of copying the framebuffer at every refresh; RGB565 or
+  XRGB8888 checked; the console in graphics mode while it runs.
+- --audio alsa|cubeb|null picks the audio driver; on a FunKey the ALSA
+  driver that mixes the streams itself, (L+R)/2 to the speaker's right
+  channel, with cubeb and then the null driver as fallbacks.
+  EKA2L1_ALSA_DEVICE names another device, EKA2L1_FBDEV_PAN pans on
+  other boards.
+---
+ src/emu/funkey/include/funkey/display.h |  19 +++--
+ src/emu/funkey/include/funkey/state.h   |   1 +
+ src/emu/funkey/src/display.cpp          | 101 ++++++++++++++++--------
+ src/emu/funkey/src/main.cpp             |   8 +-
+ src/emu/funkey/src/state.cpp            |  26 +++++-
+ 5 files changed, 111 insertions(+), 44 deletions(-)
+
+diff --git a/src/emu/funkey/include/funkey/display.h b/src/emu/funkey/include/funkey/display.h
+index f9ce1c6a9..ca985a2d7 100755
+--- a/src/emu/funkey/include/funkey/display.h
++++ b/src/emu/funkey/include/funkey/display.h
+@@ -46,24 +46,31 @@ namespace eka2l1::funkey {
+     };
+ 
+     /**
+-     * The Linux framebuffer device: the FunKey's 240x240 RGB565 panel (/dev/fb0), or any 16- or 32-bit one.
+-     * Frames are converted into the mapped memory and, when the device supports it, handed over with a pan, which
+-     * makes the FunKey's display driver send them to the panel once each (as my other FunKey S projects found).
++     * The Linux framebuffer device: the FunKey's 240x240 RGB565 panel (/dev/fb0), or any RGB565 or XRGB8888 one.
++     *
++     * Only the pages used are mapped and touched: the FunKey's display driver (fbtft) reports more memory and a
++     * larger virtual height than it backs (official FunKey-OS three frames and two, DrUm78's one and three), backs
++     * one frame, and an access past it is a bus error. Two pages are used only when the device really pans to the
++     * first one. With pan_every_frame, a single-page device is still handed each frame with a pan: the FunKey's
++     * driver then sends it to the screen once, as soon as it is complete, instead of copying the framebuffer at
++     * every refresh (59 times a second); it answers the pan with an error even when it took the frame. (Found and
++     * measured in my other FunKey S projects.)
+      */
+     class fbdev_output : public display_output {
+         int fd_;
++        int tty_;
+         std::uint8_t *mapped_;
+         std::size_t mapped_size_;
+         int width_;
+         int height_;
+-        int bpp_;
++        int bytes_per_pixel_;
+         int stride_;
+         int pages_;
+         int current_page_;
+-        bool pan_;
++        bool pan_every_frame_;
+ 
+     public:
+-        explicit fbdev_output();
++        explicit fbdev_output(const bool pan_every_frame);
+         ~fbdev_output() override;
+ 
+         bool open(const std::string &device);
+diff --git a/src/emu/funkey/include/funkey/state.h b/src/emu/funkey/include/funkey/state.h
+index 20a0f8694..bb53424eb 100755
+--- a/src/emu/funkey/include/funkey/state.h
++++ b/src/emu/funkey/include/funkey/state.h
+@@ -73,6 +73,7 @@ namespace eka2l1::funkey {
+     struct options {
+         std::string data_dir;
+         std::string cpu_backend;
++        std::string audio_backend;
+         std::vector<scripted_key> keys;
+         std::vector<double> shots;
+         std::string game_path;
+diff --git a/src/emu/funkey/src/display.cpp b/src/emu/funkey/src/display.cpp
+index 3b00fa5d0..89d021ecd 100755
+--- a/src/emu/funkey/src/display.cpp
++++ b/src/emu/funkey/src/display.cpp
+@@ -22,10 +22,12 @@
+ 
+ #include <common/log.h>
+ 
++#include <cerrno>
+ #include <cstring>
+ 
+ #include <fcntl.h>
+ #include <linux/fb.h>
++#include <linux/kd.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+@@ -36,17 +38,18 @@
+ namespace eka2l1::funkey {
+     // Framebuffer device ----------------------------------------------------------------------------------------------------
+ 
+-    fbdev_output::fbdev_output()
++    fbdev_output::fbdev_output(const bool pan_every_frame)
+         : fd_(-1)
++        , tty_(-1)
+         , mapped_(nullptr)
+         , mapped_size_(0)
+         , width_(0)
+         , height_(0)
+-        , bpp_(0)
++        , bytes_per_pixel_(0)
+         , stride_(0)
+         , pages_(1)
+         , current_page_(0)
+-        , pan_(false) {
++        , pan_every_frame_(pan_every_frame) {
+     }
+ 
+     fbdev_output::~fbdev_output() {
+@@ -70,27 +73,33 @@ namespace eka2l1::funkey {
+             return false;
+         }
+ 
+-        width_ = static_cast<int>(var.xres);
+-        height_ = static_cast<int>(var.yres);
+-        bpp_ = static_cast<int>(var.bits_per_pixel);
+-        stride_ = static_cast<int>(fix.line_length);
+-
+-        if ((bpp_ != 16) && (bpp_ != 32)) {
+-            LOG_ERROR(FRONTEND_UI, "Framebuffer depth {} bits is not supported (16 or 32)", bpp_);
++        const bool rgb565 = (var.bits_per_pixel == 16) && (var.red.offset == 11) && (var.green.offset == 5);
++        const bool xrgb8888 = (var.bits_per_pixel == 32) && (var.red.offset == 16) && (var.green.offset == 8);
++        if (!rgb565 && !xrgb8888) {
++            LOG_ERROR(FRONTEND_UI, "Framebuffer {}: unsupported format ({} bits per pixel, red at bit {})", device,
++                var.bits_per_pixel, var.red.offset);
+             close();
+             return false;
+         }
+ 
+-        // Two pages when the device has the memory for them: a frame is drawn into the page not on the screen,
+-        // then panned in. The FunKey's fbtft driver takes the pan as "send this frame now".
++        width_ = static_cast<int>(var.xres);
++        height_ = static_cast<int>(var.yres);
++        bytes_per_pixel_ = static_cast<int>(var.bits_per_pixel / 8);
++        stride_ = static_cast<int>(fix.line_length);
++
++        // Two pages only when they fit in the memory the device reports and it really pans to the first one.
+         pages_ = 1;
+-        pan_ = false;
+-        if (var.yres_virtual >= var.yres * 2) {
+-            pages_ = 2;
+-            pan_ = true;
++        current_page_ = 0;
++        const std::size_t page_bytes = static_cast<std::size_t>(stride_) * static_cast<std::size_t>(height_);
++        if ((var.yres_virtual >= 2 * var.yres) && (page_bytes * 2 <= fix.smem_len)) {
++            var.xoffset = 0;
++            var.yoffset = 0;
++            if (ioctl(fd_, FBIOPAN_DISPLAY, &var) == 0) {
++                pages_ = 2;
++            }
+         }
+ 
+-        mapped_size_ = static_cast<std::size_t>(stride_) * var.yres_virtual;
++        mapped_size_ = page_bytes * static_cast<std::size_t>(pages_);
+         mapped_ = reinterpret_cast<std::uint8_t *>(mmap(nullptr, mapped_size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0));
+         if (mapped_ == MAP_FAILED) {
+             LOG_ERROR(FRONTEND_UI, "Can't map the framebuffer: {}", strerror(errno));
+@@ -99,8 +108,17 @@ namespace eka2l1::funkey {
+             return false;
+         }
+ 
+-        LOG_INFO(FRONTEND_UI, "Framebuffer {}: {}x{} {} bpp, stride {}, {} page(s){}", device, width_, height_, bpp_, stride_, pages_,
+-            pan_ ? ", panning" : "");
++        std::memset(mapped_, 0, mapped_size_);
++
++        // The console in graphics mode, so that its text and cursor don't draw over the picture.
++        tty_ = ::open("/dev/tty0", O_RDWR | O_CLOEXEC);
++        if ((tty_ >= 0) && (ioctl(tty_, KDSETMODE, KD_GRAPHICS) != 0)) {
++            ::close(tty_);
++            tty_ = -1;
++        }
++
++        LOG_INFO(FRONTEND_UI, "Framebuffer {}: {}x{} {} bpp, stride {}, {} page(s){}", device, width_, height_,
++            var.bits_per_pixel, stride_, pages_, (pages_ == 1 && pan_every_frame_) ? ", each frame handed over with a pan" : "");
+         return true;
+     }
+ 
+@@ -114,6 +132,12 @@ namespace eka2l1::funkey {
+             ::close(fd_);
+             fd_ = -1;
+         }
++
++        if (tty_ >= 0) {
++            ioctl(tty_, KDSETMODE, KD_TEXT);
++            ::close(tty_);
++            tty_ = -1;
++        }
+     }
+ 
+     void fbdev_output::present(const std::uint32_t *rgba, const int width, const int height) {
+@@ -121,8 +145,8 @@ namespace eka2l1::funkey {
+             return;
+         }
+ 
+-        const int page = pan_ ? (current_page_ ^ 1) : 0;
+-        std::uint8_t *dest_base = mapped_ + static_cast<std::size_t>(page) * height_ * stride_;
++        const int page = (pages_ > 1) ? (current_page_ ^ 1) : 0;
++        std::uint8_t *dest_base = mapped_ + static_cast<std::size_t>(page) * static_cast<std::size_t>(height_) * stride_;
+ 
+         // The frame is expected at the screen's size (the frontend sets the swapchain to it); anything else is
+         // placed at the top left and cropped or left black.
+@@ -133,7 +157,7 @@ namespace eka2l1::funkey {
+             const std::uint32_t *src = rgba + static_cast<std::size_t>(y) * width;
+             std::uint8_t *dest = dest_base + static_cast<std::size_t>(y) * stride_;
+ 
+-            if (bpp_ == 16) {
++            if (bytes_per_pixel_ == 2) {
+                 std::uint16_t *d16 = reinterpret_cast<std::uint16_t *>(dest);
+                 for (int x = 0; x < copy_w; x++) {
+                     const std::uint32_t p = src[x];
+@@ -144,24 +168,31 @@ namespace eka2l1::funkey {
+                 std::uint32_t *d32 = reinterpret_cast<std::uint32_t *>(dest);
+                 for (int x = 0; x < copy_w; x++) {
+                     const std::uint32_t p = src[x];
+-                    // XRGB8888 as most 32-bit framebuffers lay it out.
+                     d32[x] = ((p & 0xFF) << 16) | (p & 0xFF00) | ((p >> 16) & 0xFF);
+                 }
+             }
+         }
+ 
+-        if (pan_) {
+-            fb_var_screeninfo var{};
+-            if (ioctl(fd_, FBIOGET_VSCREENINFO, &var) == 0) {
+-                var.yoffset = static_cast<std::uint32_t>(page * height_);
+-                var.activate = FB_ACTIVATE_VBL;
+-                if (ioctl(fd_, FBIOPAN_DISPLAY, &var) == 0) {
+-                    current_page_ = page;
+-                } else {
+-                    // No panning after all: draw straight into the page on the screen from now on.
+-                    pan_ = false;
+-                    pages_ = 1;
+-                }
++        if ((pages_ == 1) && !pan_every_frame_) {
++            return;
++        }
++
++        fb_var_screeninfo var{};
++        if (ioctl(fd_, FBIOGET_VSCREENINFO, &var) != 0) {
++            return;
++        }
++
++        var.xoffset = 0;
++        var.yoffset = static_cast<std::uint32_t>(page * height_);
++        const int result = ioctl(fd_, FBIOPAN_DISPLAY, &var);
++
++        if (pages_ > 1) {
++            if (result == 0) {
++                current_page_ = page;
++            } else {
++                // No panning after all: draw into the first page from now on.
++                pages_ = 1;
++                current_page_ = 0;
+             }
+         }
+     }
+diff --git a/src/emu/funkey/src/main.cpp b/src/emu/funkey/src/main.cpp
+index 294566b56..2b25fbbc6 100755
+--- a/src/emu/funkey/src/main.cpp
++++ b/src/emu/funkey/src/main.cpp
+@@ -84,7 +84,8 @@ namespace {
+             "  --stats N           a speed/memory line every N seconds (default 5, 0 for none)\n"
+             "  --cpu BACKEND       the CPU backend: 12l1r (the recompiler, a 32-bit ARM host's default), dyncom (the\n"
+             "                      interpreter), dynarmic (a PC build that has it)\n"
+-            "  --no-audio          no audio driver\n"
++            "  --audio BACKEND     alsa (default on a FunKey: mixes the streams itself), cubeb (default elsewhere), null\n"
++            "  --no-audio          the null audio driver (no sound device)\n"
+             "  --verbose           log everything\n");
+     }
+ 
+@@ -190,6 +191,8 @@ namespace {
+                 opts.stats_interval = std::atoi(v.c_str());
+             } else if (arg == "--cpu") {
+                 if (!value(opts.cpu_backend)) return false;
++            } else if (arg == "--audio") {
++                if (!value(opts.audio_backend)) return false;
+             } else if (arg == "--no-audio") {
+                 opts.no_audio = true;
+             } else if (arg == "--verbose") {
+@@ -267,7 +270,8 @@ int main(int argc, char **argv) {
+ 
+     eka2l1::funkey::capture_output *capture = nullptr;
+     if (!fbdev.empty() && (fbdev != "none")) {
+-        auto fb = std::make_unique<eka2l1::funkey::fbdev_output>();
++        // On a FunKey each frame is handed to the display driver with a pan (see display.h).
++        auto fb = std::make_unique<eka2l1::funkey::fbdev_output>(fkos_is_funkey() || std::getenv("EKA2L1_FBDEV_PAN"));
+         if (fb->open(fbdev)) {
+             state.display = std::move(fb);
+         } else {
+diff --git a/src/emu/funkey/src/state.cpp b/src/emu/funkey/src/state.cpp
+index c3ee6270e..985f84976 100755
+--- a/src/emu/funkey/src/state.cpp
++++ b/src/emu/funkey/src/state.cpp
+@@ -32,6 +32,10 @@
+ #include <cpu/arm_factory.h>
+ #include <cpu/arm_utils.h>
+ #include <drivers/audio/audio.h>
++#include <drivers/audio/backend/alsa/audio_alsa.h>
++#include <funkey/fkos.h>
++
++#include <cstdlib>
+ #include <drivers/graphics/backend/soft/graphics_soft.h>
+ #include <drivers/input/common.h>
+ #include <drivers/itc.h>
+@@ -230,7 +234,27 @@ namespace eka2l1::funkey {
+         // driver plays into the void at the right rate when none is wanted or the device cannot be opened.
+         const drivers::player_type player_be = (conf.midi_backend == config::MIDI_BACKEND_MINIBAE) ? drivers::player_type_minibae
+                                                                                                    : drivers::player_type_tsf;
+-        if (!opts.no_audio) {
++        // On a FunKey the ALSA driver that mixes the streams itself: FunKey-OS's default device plays one stream at
++        // a time (no dmix), so a second cubeb stream fails to open. Elsewhere cubeb, unless --audio says otherwise.
++        std::string backend = opts.no_audio ? "null" : opts.audio_backend;
++        if (backend.empty()) {
++            backend = fkos_is_funkey() ? "alsa" : "cubeb";
++        }
++
++        if (backend == "alsa") {
++            const char *device = std::getenv("EKA2L1_ALSA_DEVICE");
++            const bool mono_right = fkos_is_funkey() || std::getenv("EKA2L1_ALSA_MONO_RIGHT");
++            auto alsa = std::make_unique<drivers::alsa_audio_driver>(conf.audio_master_volume, player_be,
++                device ? device : "default", mono_right);
++            if (alsa->is_open()) {
++                audio_driver = std::move(alsa);
++            } else {
++                LOG_WARN(FRONTEND_CMDLINE, "The ALSA audio driver could not open its device: trying cubeb");
++                backend = "cubeb";
++            }
++        }
++
++        if (!audio_driver && (backend == "cubeb")) {
+             audio_driver = drivers::make_audio_driver(drivers::audio_driver_backend::cubeb, conf.audio_master_volume, player_be);
+             if (!audio_driver) {
+                 LOG_WARN(FRONTEND_CMDLINE, "The audio device could not be opened: the emulator runs silent");

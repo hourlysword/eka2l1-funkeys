@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Wed, 28 Oct 2026 19:50:04 -0400
+Subject: [PATCH] 12L1R: no flag save before a memory access when the flags are
+ unchanged
+
+A guest load or store saves the host flags (the guest's NZCVQ) into
+CPSR_REG before the TLB lookup, whose compares overwrite them, and
+restores them after. The save ran at every access: an MRS and three more
+instructions. Unless an instruction has changed the flags since the last
+save (cpsr_ever_updated_), CPSR_REG holds them already: the invariant the
+block exits rely on when they skip the same save. Single accesses and
+LDM/STM chains now save only then.
+---
+ src/emu/cpu/src/12l1r/visit_session.cpp | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index 805e474e2..69ea204ca 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -265,7 +265,12 @@ namespace eka2l1::arm::r12l1 {
+     bool visit_session::emit_memory_access_chain(common::armgen::arm_reg base, reg_list guest_list, bool add,
+         bool before, bool writeback, bool load, int reg_type) {
+         std::int8_t last_reg = 0;
+-        emit_cpsr_update_nzcvq();
++
++        // The lookup's compares overwrite the host flags, which hold the guest's: they are saved into CPSR_REG first
++        // and restored from it at the end. Unless an instruction has changed them since the last save, CPSR_REG
++        // already holds them (the invariant the block exits rely on too).
++        if (cpsr_ever_updated_)
++            emit_cpsr_update_nzcvq();
+ 
+         // This register must persits until this routine end.
+         // It holds the guest register address.
+@@ -596,7 +601,9 @@ namespace eka2l1::arm::r12l1 {
+     bool visit_session::emit_memory_access(common::armgen::arm_reg target, common::armgen::arm_reg base,
+         common::armgen::operand2 op2, const std::uint8_t bit_count, bool is_signed, bool add,
+         bool pre_index, bool writeback, bool read, common::armgen::arm_reg target_2, const bool is_target_host_reg) {
+-        emit_cpsr_update_nzcvq();
++        // As in emit_memory_access_chain: saved for the lookup's compares, unless CPSR_REG holds them already.
++        if (cpsr_ever_updated_)
++            emit_cpsr_update_nzcvq();
+ 
+         if (!writeback) {
+             // Post index can also cause a writeback, so we might check that as well

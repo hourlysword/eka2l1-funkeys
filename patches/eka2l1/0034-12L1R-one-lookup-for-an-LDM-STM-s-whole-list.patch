@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Thu, 29 Oct 2026 00:13:46 -0400
+Subject: [PATCH] 12L1R: one lookup for an LDM/STM's whole list
+
+LDM, STM, PUSH and POP of general registers did a lookup, a page check and an
+inline slow path for every register. Their words lie in [low, low + 4n): the
+low end is now looked up once and the words checked to stay in its page, then
+each register is a single load or store from the host address.
+
+A miss or a page boundary among the words goes out of line: the guest's
+registers to the core state as the register cache had them at the branch, the
+whole list done by access_chain_slow through the memory callbacks, then the
+registers the fast path leaves in host registers loaded back
+(reg_cache::emit_reload), so that both paths meet in the same state. The VFP
+register chains keep the old code.
+
+The console: outdoors 10.5 to 11.1 frames a second; with the stack runs, the
+menus 9.8-9.9 to 10.8-11.4 and the first room 7.9-8.3 to 10.9-11.3, the
+screens byte for byte the same. The main menu under qemu-arm: 19.80 to 19.22 M
+instructions a frame.
+---
+ src/emu/cpu/include/cpu/12l1r/block_gen.h     |   7 +
+ src/emu/cpu/include/cpu/12l1r/reg_cache.h     |   6 +
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |   4 +
+ src/emu/cpu/src/12l1r/block_gen.cpp           |  34 ++++
+ src/emu/cpu/src/12l1r/reg_cache.cpp           |  10 ++
+ src/emu/cpu/src/12l1r/visit_session.cpp       | 148 ++++++++++++++++++
+ 6 files changed, 209 insertions(+)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/block_gen.h b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+index bc61636eb..6fe62fc9c 100644
+--- a/src/emu/cpu/include/cpu/12l1r/block_gen.h
++++ b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+@@ -171,6 +171,13 @@ namespace eka2l1::arm::r12l1 {
+ 
+         bool stack_run_allowed(const vaddress run_addr) const;
+ 
++        // The out-of-line path of LDM and STM of general registers (visit_session::emit_memory_access_chain_gpr):
++        // the list's words from low up, loaded into or stored from the guest's registers in the core state through
++        // the memory callbacks. list_flags: the list (bits 0-15), a load (bit 16), a register not to load (bits
++        // 17-21: the base with writeback; 16 for none). pc_store is what a store of PC writes. Returns the word loaded
++        // for PC, if loaded.
++        std::uint32_t access_chain_slow(const vaddress low, const std::uint32_t list_flags, const std::uint32_t pc_store);
++
+         // EKA2L1_12L1R_STACK_TEST=N (tests): every run's prologue goes through resolve_stack_window, which fails
+         // every Nth time, so that the block leaves before the run
+         bool stack_test_mode() const {
+diff --git a/src/emu/cpu/include/cpu/12l1r/reg_cache.h b/src/emu/cpu/include/cpu/12l1r/reg_cache.h
+index 68567b72c..cf2fd55ec 100644
+--- a/src/emu/cpu/include/cpu/12l1r/reg_cache.h
++++ b/src/emu/cpu/include/cpu/12l1r/reg_cache.h
+@@ -91,5 +91,11 @@ namespace eka2l1::arm::r12l1 {
+         void release_spill_lock_all();
+ 
+         void copy_state(common::armgen::arm_reg state_reg);
++
++        /**
++         * @brief   Emit loads of every guest register this cache has in a host register from the core state, the
++         *          cache unchanged (an out-of-line path that went through the core state ends in this cache's state).
++         */
++        void emit_reload();
+     };
+ }
+\ No newline at end of file
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index d15c2380f..96add0533 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -119,6 +119,10 @@ namespace eka2l1::arm::r12l1 {
+         bool emit_memory_access_chain(common::armgen::arm_reg base, reg_list guest_list, bool add,
+             bool before, bool writeback, bool load, int reg_type = ACCESS_CHAIN_REG_TYPE_GPR);
+ 
++        // LDM, STM, PUSH and POP of general registers: one lookup for the whole list
++        bool emit_memory_access_chain_gpr(common::armgen::arm_reg base, reg_list guest_list, bool add,
++            bool before, bool writeback, bool load);
++
+         bool emit_memory_access(common::armgen::arm_reg target, common::armgen::arm_reg base,
+             common::armgen::operand2 op2, const std::uint8_t bit_count, bool is_signed, bool add,
+             bool pre_index, bool writeback, bool read, common::armgen::arm_reg target_2 = common::armgen::INVALID_REG,
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index 9e2108c35..73dca6e0e 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -397,6 +397,40 @@ namespace eka2l1::arm::r12l1 {
+         return true;
+     }
+ 
++    std::uint32_t dashixiong_block::access_chain_slow(const vaddress low, const std::uint32_t list_flags,
++        const std::uint32_t pc_store) {
++        core_state &state = parent_->jit_state_;
++
++        const std::uint32_t list = list_flags & 0xFFFF;
++        const bool load = (list_flags & (1 << 16)) != 0;
++        const std::uint32_t skip = (list_flags >> 17) & 0x1F;
++
++        std::uint32_t pc_loaded = 0;
++        vaddress addr = low;
++
++        for (std::uint32_t reg = 0; reg < 16; reg++) {
++            if (!(list & (1 << reg))) {
++                continue;
++            }
++
++            if (load) {
++                const std::uint32_t value = read_dword(addr);
++
++                if (reg == 15) {
++                    pc_loaded = value;
++                } else if (reg != skip) {
++                    state.gprs_[reg] = value;
++                }
++            } else {
++                write_dword(addr, (reg == 15) ? pc_store : state.gprs_[reg]);
++            }
++
++            addr += 4;
++        }
++
++        return pc_loaded;
++    }
++
+     bool dashixiong_block::is_arm_memory_access(const vaddress addr) {
+         std::uint32_t inst = 0;
+         if (!parent_->read_code(addr, &inst)) {
+diff --git a/src/emu/cpu/src/12l1r/reg_cache.cpp b/src/emu/cpu/src/12l1r/reg_cache.cpp
+index 0460bf134..41a28945d 100644
+--- a/src/emu/cpu/src/12l1r/reg_cache.cpp
++++ b/src/emu/cpu/src/12l1r/reg_cache.cpp
+@@ -69,6 +69,16 @@ namespace eka2l1::arm::r12l1 {
+         // TODO: Store FPCSR and ExtRegs too!
+     }
+ 
++    void reg_cache::emit_reload() {
++        for (int i = 0; i < 15; i++) {
++            const guest_register_info &info = guest_gpr_infos_[i];
++
++            if (info.curr_location_ & GUEST_REGISTER_LOC_HOST_REG) {
++                big_block_->LDR(info.host_reg_, CORE_STATE_REG, get_offset_to_reg_in_core_state(i));
++            }
++        }
++    }
++
+     bool reg_cache::load_gpr_to_host(common::armgen::arm_reg dest_reg, common::armgen::arm_reg source_guest_reg) {
+         if ((dest_reg < common::armgen::R0) || (dest_reg >= common::armgen::R15)) {
+             LOG_ERROR(CPU_12L1R, "Invalid register to load from!");
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index aa09f2025..22bf586e7 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -108,6 +108,11 @@ namespace eka2l1::arm::r12l1 {
+             run_addr + 4 * (packed >> 14));
+     }
+ 
++    static std::uint32_t dashixiong_access_chain_slow_router(dashixiong_block *self, const vaddress low,
++        const std::uint32_t list_flags, const std::uint32_t pc_store) {
++        return self->access_chain_slow(low, list_flags, pc_store);
++    }
++
+     visit_session::visit_session(dashixiong_block *bro, translated_block *crr)
+         : flag_(common::CC_NV)
+         , cond_modified_(false)
+@@ -801,8 +806,151 @@ namespace eka2l1::arm::r12l1 {
+         emit_return_to_dispatch();
+     }
+ 
++    // LDM, STM, PUSH, POP of general registers. Their words lie in [low, low + 4n), n the registers: the low end is
++    // looked up in the TLB and the words checked to stay in its page, then each register is a single load or store
++    // from the host address. A miss, or a page boundary among the words, goes out of line: the guest's registers to
++    // the core state (as the register cache had them at the branch), the whole list done by access_chain_slow through
++    // the memory callbacks, then the registers the fast path leaves in host registers loaded back, so that both paths
++    // meet in the same state. It was a lookup, a page check and a slow path inline for every register.
++    bool visit_session::emit_memory_access_chain_gpr(common::armgen::arm_reg base, reg_list guest_list, bool add,
++        bool before, bool writeback, bool load) {
++        const std::uint32_t list = static_cast<std::uint32_t>(guest_list) & 0xFFFF;
++        const std::uint32_t count = static_cast<std::uint32_t>(__builtin_popcount(list));
++        const std::uint32_t base_index = static_cast<std::uint32_t>(base - common::armgen::R0);
++
++        if (cpsr_ever_updated_) {
++            emit_cpsr_update_nzcvq();
++        }
++
++        const common::armgen::arm_reg base_mapped = reg_supplier_.map(base, writeback ? ALLOCATE_FLAG_DIRTY : 0);
++        reg_supplier_.spill_lock(base);
++
++        // A load of PC goes into a scratch register, written to PC once the rest is done
++        const bool loads_pc = load && (list & (1 << 15));
++        const common::armgen::arm_reg pc_value = loads_pc ? reg_supplier_.scratch() : common::armgen::INVALID_REG;
++        const std::uint32_t pc_store = crr_block_->current_aligned_address() + (crr_block_->thumb_ ? 4 : 8);
++
++        // The lowest word's address: from the base for IA, the next word for IB, n - 1 or n words down for DA, DB
++        const std::uint32_t size = 4 * count;
++        const std::int32_t low_offset = add ? (before ? 4 : 0) : (before ? -static_cast<std::int32_t>(size)
++                                                                         : -static_cast<std::int32_t>(size - 4));
++
++        const common::armgen::arm_reg host = reg_supplier_.scratch();
++        if (low_offset >= 0) {
++            big_block_->ADDI2R(host, base_mapped, static_cast<std::uint32_t>(low_offset), ALWAYS_SCRATCH1);
++        } else {
++            big_block_->SUBI2R(host, base_mapped, static_cast<std::uint32_t>(-low_offset), ALWAYS_SCRATCH1);
++        }
++
++        const common::armgen::arm_reg offset_reg = emit_address_offset_lookup(host, load);
++        const common::armgen::fixup_branch to_slow = big_block_->B_CC(common::CC_NEQ);
++
++        big_block_->UBFX(ALWAYS_SCRATCH2, host, 0, CPAGE_BITS);
++        big_block_->CMPI2R(ALWAYS_SCRATCH2, CPAGE_SIZE - size, ALWAYS_SCRATCH1);
++        const common::armgen::fixup_branch to_slow_across = big_block_->B_CC(common::CC_HI);
++
++        big_block_->ADD(host, host, offset_reg);
++        reg_supplier_.done_scratching_this(offset_reg);
++
++        // The state the out-of-line path starts from (host there still holds the guest address)
++        reg_cache cache_at_branch = reg_supplier_;
++
++        // With writeback, a load into the base is unpredictable: as before, the base keeps the written-back address
++        const bool skip_base = load && writeback && (list & (1 << base_index));
++
++        std::int32_t disp = 0;
++        for (std::uint32_t reg = 0; reg < 16; reg++) {
++            if (!(list & (1 << reg))) {
++                continue;
++            }
++
++            const common::armgen::operand2 at(static_cast<std::uint32_t>(disp));
++            disp += 4;
++
++            if (reg == 15) {
++                if (load) {
++                    big_block_->LDR(pc_value, host, at);
++                } else {
++                    big_block_->MOVI2R(ALWAYS_SCRATCH1, pc_store);
++                    big_block_->STR(ALWAYS_SCRATCH1, host, at);
++                }
++
++                continue;
++            }
++
++            if (load && skip_base && (reg == base_index)) {
++                continue;
++            }
++
++            const common::armgen::arm_reg guest = static_cast<common::armgen::arm_reg>(common::armgen::R0 + reg);
++            const common::armgen::arm_reg mapped = reg_supplier_.map(guest, load ? ALLOCATE_FLAG_DIRTY : 0);
++
++            if (load) {
++                big_block_->LDR(mapped, host, at);
++            } else {
++                // The base's value before any writeback, which comes after
++                big_block_->STR(mapped, host, at);
++            }
++        }
++
++        const std::uint8_t *done = big_block_->get_code_pointer();
++        reg_cache cache_at_done = reg_supplier_;
++
++        std::uint32_t list_flags = list | (load ? (1 << 16) : 0) | ((skip_base ? base_index : 16) << 17);
++
++        far_code_.push_back([this, to_slow, to_slow_across, done, host, pc_value, list_flags, pc_store,
++                                cache_at_branch, cache_at_done]() mutable {
++            big_block_->set_jump_target(to_slow);
++            big_block_->set_jump_target(to_slow_across);
++
++            cache_at_branch.flush_all();
++
++            if (host != common::armgen::R1) {
++                big_block_->MOV(common::armgen::R1, host);
++            }
++
++            big_block_->MOVI2R(common::armgen::R2, list_flags);
++            big_block_->MOVI2R(common::armgen::R3, pc_store);
++            big_block_->MOVI2R(common::armgen::R0, reinterpret_cast<std::uint32_t>(big_block_));
++            big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_access_chain_slow_router);
++
++            if (pc_value != common::armgen::INVALID_REG) {
++                big_block_->MOV(pc_value, common::armgen::R0);
++            }
++
++            cache_at_done.emit_reload();
++            big_block_->B(done);
++        });
++
++        if (writeback) {
++            if (add) {
++                big_block_->ADDI2R(base_mapped, base_mapped, size, ALWAYS_SCRATCH1);
++            } else {
++                big_block_->SUBI2R(base_mapped, base_mapped, size, ALWAYS_SCRATCH1);
++            }
++        }
++
++        reg_supplier_.done_scratching_this(host);
++        reg_supplier_.release_spill_lock(base);
++
++        emit_cpsr_restore_nzcvq();
++
++        if (loads_pc) {
++            big_block_->emit_pc_write_exchange(pc_value);
++            reg_supplier_.done_scratching_this(pc_value);
++            emit_return_to_dispatch(true);
++            return false;
++        }
++
++        return true;
++    }
++
+     bool visit_session::emit_memory_access_chain(common::armgen::arm_reg base, reg_list guest_list, bool add,
+         bool before, bool writeback, bool load, int reg_type) {
++        if ((reg_type == ACCESS_CHAIN_REG_TYPE_GPR) && (static_cast<std::uint32_t>(guest_list) & 0xFFFF)) {
++            return emit_memory_access_chain_gpr(base, guest_list, add, before, writeback, load);
++        }
++
+         std::int8_t last_reg = 0;
+ 
+         // The lookup's compares overwrite the host flags, which hold the guest's: they are saved into CPSR_REG first

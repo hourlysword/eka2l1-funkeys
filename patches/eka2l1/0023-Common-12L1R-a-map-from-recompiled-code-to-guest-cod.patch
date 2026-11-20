@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Wed, 28 Oct 2026 19:27:20 -0400
+Subject: [PATCH] Common, 12L1R: a map from recompiled code to guest code for
+ profilers
+
+A profiler that samples host addresses (the FunKey port's fkprof) sees the
+12L1R recompiler's output as one anonymous code buffer. With
+EKA2L1_PROFILE_MAP set to a file name, the emulator now writes what the
+samples need to be named: each code segment attached to a process with
+its guest code address and size, the recompiler's dispatch code, every
+block compiled (host address and size, guest address and size,
+instruction count, ARM or Thumb), and each time the code cache is emptied
+(host addresses are reused after that). Without the variable nothing is
+written.
+
+The code segment's log line now gives its code size too.
+---
+ src/emu/common/CMakeLists.txt           |   2 +
+ src/emu/common/include/common/profmap.h |  48 ++++++++++++
+ src/emu/common/src/profmap.cpp          | 100 ++++++++++++++++++++++++
+ src/emu/cpu/src/12l1r/block_gen.cpp     |  12 +++
+ src/emu/kernel/src/codeseg.cpp          |   5 +-
+ 5 files changed, 166 insertions(+), 1 deletion(-)
+ create mode 100644 src/emu/common/include/common/profmap.h
+ create mode 100644 src/emu/common/src/profmap.cpp
+
+diff --git a/src/emu/common/CMakeLists.txt b/src/emu/common/CMakeLists.txt
+index 147f2918e..f900186dd 100644
+--- a/src/emu/common/CMakeLists.txt
++++ b/src/emu/common/CMakeLists.txt
+@@ -47,6 +47,7 @@ add_library(common
+         include/common/paint.h
+         include/common/path.h
+         include/common/platform.h
++        include/common/profmap.h
+         include/common/queue.h
+         include/common/random.h
+         include/common/raw_bind.h
+@@ -88,6 +89,7 @@ add_library(common
+         src/log.cpp
+         src/paint.cpp
+         src/path.cpp
++        src/profmap.cpp
+         src/random.cpp
+         src/runlen.cpp
+         src/svg.cpp
+diff --git a/src/emu/common/include/common/profmap.h b/src/emu/common/include/common/profmap.h
+new file mode 100644
+index 000000000..853f86970
+--- /dev/null
++++ b/src/emu/common/include/common/profmap.h
+@@ -0,0 +1,48 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++
++namespace eka2l1::common {
++    /**
++     * \brief A map from the recompiler's host code back to guest code, for profilers that sample host addresses.
++     *
++     * With EKA2L1_PROFILE_MAP set to a file name, these write one line per event to it (buffered; flushed with the
++     * other stdio streams when the emulator stops), which a profiler's report can join with its samples:
++     *
++     *   M <guest code address> <code size> <name>      a code segment attached to a process
++     *   D <host address> <size>                        the recompiler's own dispatch code
++     *   B <host address> <host size> <guest address> <guest size> <instructions> <a|t>    a block compiled
++     *   F                                              the code cache emptied: host addresses are reused after this
++     *
++     * Numbers are hexadecimal but the instruction count. Without the variable every call returns at once.
++     */
++    bool profile_map_enabled();
++
++    void profile_map_module(const std::uint32_t code_addr, const std::uint32_t code_size, const std::string &name);
++    void profile_map_dispatch(const void *host, const std::size_t host_size);
++    void profile_map_block(const void *host, const std::size_t host_size, const std::uint32_t guest,
++        const std::uint32_t guest_size, const std::uint32_t inst_count, const bool thumb);
++    void profile_map_code_flush();
++}
+diff --git a/src/emu/common/src/profmap.cpp b/src/emu/common/src/profmap.cpp
+new file mode 100644
+index 000000000..2a60e0197
+--- /dev/null
++++ b/src/emu/common/src/profmap.cpp
+@@ -0,0 +1,100 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <common/profmap.h>
++
++#include <cstdio>
++#include <cstdlib>
++#include <mutex>
++
++namespace eka2l1::common {
++    namespace {
++        struct profile_map_file {
++            std::mutex lock_;
++            std::FILE *file_ = nullptr;
++
++            profile_map_file() {
++                const char *path = std::getenv("EKA2L1_PROFILE_MAP");
++                if (path && path[0]) {
++                    file_ = std::fopen(path, "w");
++                    if (file_) {
++                        // Blocks are compiled in bursts: a big buffer keeps the writes off the recompiler's path.
++                        std::setvbuf(file_, nullptr, _IOFBF, 256 * 1024);
++                    }
++                }
++            }
++        };
++
++        profile_map_file &map_file() {
++            static profile_map_file instance;
++            return instance;
++        }
++
++        unsigned long long host_value(const void *host) {
++            return static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(host));
++        }
++    }
++
++    bool profile_map_enabled() {
++        return map_file().file_ != nullptr;
++    }
++
++    void profile_map_module(const std::uint32_t code_addr, const std::uint32_t code_size, const std::string &name) {
++        profile_map_file &map = map_file();
++        if (!map.file_) {
++            return;
++        }
++
++        const std::lock_guard<std::mutex> guard(map.lock_);
++        std::fprintf(map.file_, "M %08x %x %s\n", code_addr, code_size, name.c_str());
++    }
++
++    void profile_map_dispatch(const void *host, const std::size_t host_size) {
++        profile_map_file &map = map_file();
++        if (!map.file_) {
++            return;
++        }
++
++        const std::lock_guard<std::mutex> guard(map.lock_);
++        std::fprintf(map.file_, "D %llx %zx\n", host_value(host), host_size);
++    }
++
++    void profile_map_block(const void *host, const std::size_t host_size, const std::uint32_t guest,
++        const std::uint32_t guest_size, const std::uint32_t inst_count, const bool thumb) {
++        profile_map_file &map = map_file();
++        if (!map.file_) {
++            return;
++        }
++
++        const std::lock_guard<std::mutex> guard(map.lock_);
++        std::fprintf(map.file_, "B %llx %zx %08x %x %u %c\n", host_value(host), host_size, guest, guest_size,
++            inst_count, thumb ? 't' : 'a');
++    }
++
++    void profile_map_code_flush() {
++        profile_map_file &map = map_file();
++        if (!map.file_) {
++            return;
++        }
++
++        const std::lock_guard<std::mutex> guard(map.lock_);
++        std::fputs("F\n", map.file_);
++    }
++}
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index b0a878c7c..47fafc1c6 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -34,6 +34,7 @@
+ 
+ #include <common/algorithm.h>
+ #include <common/log.h>
++#include <common/profmap.h>
+ 
+ namespace eka2l1::arm::r12l1 {
+     static constexpr std::size_t MAX_CODE_SPACE_BYTES = common::MB(32);
+@@ -60,7 +61,10 @@ namespace eka2l1::arm::r12l1 {
+         clear_fast_dispatch();
+ 
+         alloc_codespace(MAX_CODE_SPACE_BYTES);
++
++        const std::uint8_t *control_funcs = get_code_pointer();
+         assemble_control_funcs();
++        common::profile_map_dispatch(control_funcs, static_cast<std::size_t>(get_code_pointer() - control_funcs));
+ 
+         cache_.set_on_block_invalidate_callback([this](translated_block *to_destroy) {
+             edit_block_links(to_destroy, true);
+@@ -305,7 +309,11 @@ namespace eka2l1::arm::r12l1 {
+         cache_.flush_all();
+ 
+         clear_codespace(0);
++        common::profile_map_code_flush();
++
++        const std::uint8_t *control_funcs = get_code_pointer();
+         assemble_control_funcs();
++        common::profile_map_dispatch(control_funcs, static_cast<std::size_t>(get_code_pointer() - control_funcs));
+     }
+ 
+     bool dashixiong_block::raise_guest_exception(const exception_type exc, const std::uint32_t usrdata) {
+@@ -815,6 +823,10 @@ namespace eka2l1::arm::r12l1 {
+         end_write();
+         flush_icache();
+ 
++        // finalize() has set the block's host size: everything emitted since start_new_block()
++        common::profile_map_block(block->translated_code_, block->translated_size_, block->start_address(),
++            block->size_, block->inst_count_, block->thumb_);
++
+         return block;
+     }
+ 
+diff --git a/src/emu/kernel/src/codeseg.cpp b/src/emu/kernel/src/codeseg.cpp
+index 183b758b0..e20b0cd0e 100644
+--- a/src/emu/kernel/src/codeseg.cpp
++++ b/src/emu/kernel/src/codeseg.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include <common/algorithm.h>
+ #include <common/log.h>
++#include <common/profmap.h>
+ #include <kernel/codeseg.h>
+ #include <kernel/kernel.h>
+ #include <loader/common.h>
+@@ -326,8 +327,10 @@ namespace eka2l1::kernel {
+             data_base_ptr = reinterpret_cast<std::uint8_t *>(kern->get_memory_system()->get_real_pointer(data_addr));
+         }
+ 
+-        LOG_INFO(KERNEL, "{} (UID3=0x{:X}) runtime code: 0x{:x}", name(), uids[2], the_addr_of_code_run);
++        LOG_INFO(KERNEL, "{} (UID3=0x{:X}) runtime code: 0x{:x}, 0x{:x} bytes", name(), uids[2], the_addr_of_code_run,
++            code_size);
+         LOG_INFO(KERNEL, "{} (UID3=0x{:X}) runtime data: 0x{:x}", name(), uids[2], the_addr_of_data_run);
++        common::profile_map_module(the_addr_of_code_run, code_size, name());
+ 
+         if (attaches.empty()) {
+             if (!garbage_link.alone()) {

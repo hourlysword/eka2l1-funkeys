@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Wed, 28 Oct 2026 20:00:34 -0400
+Subject: [PATCH] 12L1R: a shorter TLB lookup for guest memory accesses
+
+The lookup took 18 instructions and four dependent loads: the TLB's
+address from the core state, the entry's tag (compared by page number,
+so an empty slot's tag matched page 0xFFFFF and the host page needed a
+null test with a branch of its own), the host page, then the data. Now:
+the TLB's address as an immediate (it is the core's and stays put), the
+index with UBFX, the tag compared whole with the page's address (no
+page's address equals the empty tag, and the MMU fills a slot only with
+a host page), and the hit or miss taken by conditional execution
+instead of branches: 11 instructions, three dependent loads.
+
+A load or store without writeback also adds its offset straight into
+the scratch register that holds the address, instead of copying the base
+and adding to the copy.
+---
+ src/emu/cpu/include/cpu/12l1r/block_gen.h |  3 +
+ src/emu/cpu/src/12l1r/block_gen.cpp       |  4 +
+ src/emu/cpu/src/12l1r/visit_session.cpp   | 93 ++++++++++++-----------
+ 3 files changed, 55 insertions(+), 45 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/block_gen.h b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+index db4eec4f5..59e9aeaf2 100644
+--- a/src/emu/cpu/include/cpu/12l1r/block_gen.h
++++ b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+@@ -145,5 +145,8 @@ namespace eka2l1::arm::r12l1 {
+         std::uint32_t current_compiling_fpscr() const {
+             return current_fpscr_;
+         }
++
++        // The TLB the recompiled code looks guest addresses up in: the core's, fixed for its life
++        const void *tlb_entries() const;
+     };
+ }
+\ No newline at end of file
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index 47fafc1c6..371049b2e 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -298,6 +298,10 @@ namespace eka2l1::arm::r12l1 {
+         return cache_.lookup_block(addr);
+     }
+ 
++    const void *dashixiong_block::tlb_entries() const {
++        return parent_->mem_cache_.entries;
++    }
++
+     void dashixiong_block::flush_range(const vaddress start, const vaddress end) {
+         cache_.flush_range(start, end);
+     }
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index 47ca2a37f..023981ce4 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -162,44 +162,35 @@ namespace eka2l1::arm::r12l1 {
+         std::uint8_t **lookup_route) {
+         static_assert(sizeof(tlb_entry) == 16);
+ 
+-        std::uint32_t offset_to_load = (for_read) ? offsetof(tlb_entry, read_addr) : offsetof(tlb_entry, write_addr);
++        const std::uint32_t offset_to_load = (for_read) ? offsetof(tlb_entry, read_addr) : offsetof(tlb_entry, write_addr);
+         common::armgen::arm_reg final_addr = reg_supplier_.scratch();
+ 
+         if (lookup_route) {
+             *lookup_route = big_block_->get_writeable_code_ptr();
+         }
+ 
+-        big_block_->LSR(ALWAYS_SCRATCH1, base, CPAGE_BITS);
+-        big_block_->MOV(final_addr, ALWAYS_SCRATCH1); // Remember page number of the target.
+-        big_block_->ANDI2R(ALWAYS_SCRATCH1, ALWAYS_SCRATCH1, TLB_ENTRY_MASK, ALWAYS_SCRATCH2);
+-
+-        // Calculate the offset
+-        big_block_->LSL(ALWAYS_SCRATCH1, ALWAYS_SCRATCH1, 4);
+-        big_block_->LDR(ALWAYS_SCRATCH2, CORE_STATE_REG, offsetof(core_state, entries_));
+-        big_block_->ADD(ALWAYS_SCRATCH1, ALWAYS_SCRATCH1, ALWAYS_SCRATCH2);
+-
+-        // Scratch 1 now holds our TLB entry
+-        // Check if the entry in TLB and the page we are looking for are identical
+-        // This is done by abadoning page offset (12 bits) to compare
+-        big_block_->LDR(ALWAYS_SCRATCH2, ALWAYS_SCRATCH1, offset_to_load);
+-        big_block_->LSR(ALWAYS_SCRATCH2, ALWAYS_SCRATCH2, CPAGE_BITS);
+-        big_block_->CMP(final_addr, ALWAYS_SCRATCH2);
+-
++        // The entry. The TLB belongs to the core and stays where it is, so its address is an immediate rather than a
++        // load from the core state; the index is the page number's low bits.
++        big_block_->UBFX(ALWAYS_SCRATCH1, base, CPAGE_BITS, TLB_LOOKUP_BIT_COUNT);
++        big_block_->MOVI2R(final_addr, reinterpret_cast<std::uint32_t>(big_block_->tlb_entries()));
++        big_block_->ADD(ALWAYS_SCRATCH1, final_addr, common::armgen::operand2(ALWAYS_SCRATCH1, common::armgen::ST_LSL, 4));
++
++        // The tag is the page's address, or TLB_INVALID_ADDR, which is no page's address: compared whole, an empty or
++        // forbidding slot never matches, and a matching one always has its host page (the MMU fills only those), so
++        // the host address needs no test of its own.
++        big_block_->LSR(ALWAYS_SCRATCH2, base, CPAGE_BITS);
++        big_block_->LDR(final_addr, ALWAYS_SCRATCH1, offset_to_load);
++        big_block_->CMP(final_addr, common::armgen::operand2(ALWAYS_SCRATCH2, common::armgen::ST_LSL, CPAGE_BITS));
++
++        // A hit: the host page plus the offset in it. A miss: 0, for the caller's slow path. No branches.
++        big_block_->set_cc(common::CC_EQ);
++        big_block_->LDR(final_addr, ALWAYS_SCRATCH1, offsetof(tlb_entry, host_base));
++        big_block_->UBFX(ALWAYS_SCRATCH2, base, 0, CPAGE_BITS);
++        big_block_->ADD(final_addr, final_addr, ALWAYS_SCRATCH2);
+         big_block_->set_cc(common::CC_NEQ);
+         big_block_->MOV(final_addr, 0);
+         big_block_->set_cc(common::CC_AL);
+ 
+-        common::armgen::fixup_branch tlb_miss = big_block_->B_CC(common::CC_NEQ);
+-
+-        // Load the address
+-        big_block_->LDR(final_addr, ALWAYS_SCRATCH1, offsetof(tlb_entry, host_base));
+-        big_block_->CMP(final_addr, 0);
+-        common::armgen::fixup_branch tlb_miss_2 = big_block_->B_CC(common::CC_EQ);
+-        big_block_->ANDI2R(ALWAYS_SCRATCH2, base, CPAGE_MASK, ALWAYS_SCRATCH1);
+-        big_block_->ADD(final_addr, final_addr, ALWAYS_SCRATCH2);
+-
+-        big_block_->set_jump_target(tlb_miss);
+-        big_block_->set_jump_target(tlb_miss_2);
+         return final_addr;
+     }
+ 
+@@ -633,11 +624,37 @@ namespace eka2l1::arm::r12l1 {
+             base_spill_locked = true;
+         }
+ 
++        auto emit_base_mod_to = [&](common::armgen::arm_reg dest, common::armgen::arm_reg source) {
++            // Have to handle this since unlike load/store, ALU operations use 12bit
++            // for operand2 Imm12Mod, not imm12.
++            if (op2.get_type() == common::armgen::TYPE_IMM) {
++                if (op2.Imm12() != 0) {
++                    if (add)
++                        big_block_->ADDI2R(dest, source, op2.Imm12(), ALWAYS_SCRATCH1);
++                    else
++                        big_block_->SUBI2R(dest, source, op2.Imm12(), ALWAYS_SCRATCH1);
++                } else if (dest != source) {
++                    big_block_->MOV(dest, source);
++                }
++            } else {
++                if (add)
++                    big_block_->ADD(dest, source, op2);
++                else
++                    big_block_->SUB(dest, source, op2);
++            }
++        };
++
++        bool base_modified = false;
++
+         if ((!writeback) && (base != common::armgen::R15)) {
++            // The address goes into a scratch register, the base register untouched. Without writeback the access is
++            // pre-indexed (a post-indexed one writes back), so the offset is added on the way: one instruction, not a
++            // copy and an add.
+             common::armgen::arm_reg scratch_base = reg_supplier_.scratch();
+-            big_block_->MOV(scratch_base, base_mapped);
++            emit_base_mod_to(scratch_base, base_mapped);
+ 
+             base_mapped = scratch_base;
++            base_modified = true;
+ 
+             // Spill whether you want we are done! :DDD
+             reg_supplier_.release_spill_lock(base);
+@@ -653,24 +670,10 @@ namespace eka2l1::arm::r12l1 {
+         }
+ 
+         auto emit_base_mod = [&]() {
+-            // Have to handle this since unlike load/store, ALU operations use 12bit
+-            // for operand2 Imm12Mod, not imm12.
+-            if (op2.get_type() == common::armgen::TYPE_IMM) {
+-                if (op2.Imm12() != 0) {
+-                    if (add)
+-                        big_block_->ADDI2R(base_mapped, base_mapped, op2.Imm12(), ALWAYS_SCRATCH1);
+-                    else
+-                        big_block_->SUBI2R(base_mapped, base_mapped, op2.Imm12(), ALWAYS_SCRATCH1);
+-                }
+-            } else {
+-                if (add)
+-                    big_block_->ADD(base_mapped, base_mapped, op2);
+-                else
+-                    big_block_->SUB(base_mapped, base_mapped, op2);
+-            }
++            emit_base_mod_to(base_mapped, base_mapped);
+         };
+ 
+-        if (pre_index) {
++        if (pre_index && !base_modified) {
+             emit_base_mod();
+         }
+ 

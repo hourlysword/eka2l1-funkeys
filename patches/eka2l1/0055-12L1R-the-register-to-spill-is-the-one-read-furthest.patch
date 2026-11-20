@@ -1,0 +1,350 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Fri, 30 Oct 2026 16:01:10 -0400
+Subject: [PATCH] 12L1R: the register to spill is the one read furthest ahead
+
+With every host register of the cache holding a guest register, the least
+recently used one was spilled, though the next instruction might read it
+while another would not be read again before the block ends. The ARM code
+ahead (up to 32 instructions, or to the block's end) is decoded once per
+block, and the register spilled is the one read furthest ahead, or not at all
+(written whole first, or not read before the block ends); between equals a
+clean one, which needs no store. A register the instruction being translated
+has mapped is never taken while others can be: translations count on theirs
+staying put without spill locks, as the least recently used order made sure.
+Thumb code keeps that order. EKA2L1_12L1R_SPILL=lru spills the least recently
+used register, as before.
+---
+ src/emu/cpu/include/cpu/12l1r/reg_cache.h     |  16 ++-
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |  11 +-
+ src/emu/cpu/src/12l1r/reg_cache.cpp           |  64 ++++++++++-
+ src/emu/cpu/src/12l1r/visit_session.cpp       | 102 +++++++++++++++++-
+ 4 files changed, 183 insertions(+), 10 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/reg_cache.h b/src/emu/cpu/include/cpu/12l1r/reg_cache.h
+index 0412c6886..9ce33748f 100644
+--- a/src/emu/cpu/include/cpu/12l1r/reg_cache.h
++++ b/src/emu/cpu/include/cpu/12l1r/reg_cache.h
+@@ -36,8 +36,16 @@ namespace eka2l1::arm::r12l1 {
+     // it before each instruction, and the cache and its copies (a stretch's start, the snapshots for out-of-line code)
+     // point at the one instance.
+     struct instruction_regs {
++        static constexpr std::uint8_t NEVER_READ = 0xFF;
++
+         std::uint16_t write_only = 0; ///< Guest registers it writes whole without reading them: mapped unloaded
+         std::uint16_t unloaded = 0; ///< Those mapped so, dropped unstored should the translation give up before writing
++        std::uint32_t start_time = 0; ///< The cache's time at its start: the registers used since are its own
++        bool lookahead = false; ///< next_read holds the code ahead (ARM code)
++
++        // Instructions until each guest register is read next (0: by this one, which also counts the ones it writes);
++        // NEVER_READ: written whole first, or not read before the block ends
++        std::uint8_t next_read[16] = {};
+     };
+ 
+     class reg_cache {
+@@ -63,11 +71,13 @@ namespace eka2l1::arm::r12l1 {
+     public:
+         explicit reg_cache(dashixiong_block *bblock);
+ 
+-        // Where the information on the instruction being translated is (visit_session's)
++        // Where the information on the instruction being translated is (visit_session's), and its start
+         void attach(instruction_regs *now) {
+             now_ = now;
+         }
+ 
++        void begin_instruction();
++
+         // Whether the instruction being translated writes the guest register whole without reading it
+         bool write_only(const common::armgen::arm_reg guest_reg) const {
+             return now_ && (guest_reg >= common::armgen::R0) && (guest_reg < common::armgen::R15)
+@@ -78,6 +88,10 @@ namespace eka2l1::arm::r12l1 {
+         // (it runs again elsewhere, or raises an exception, from the core state)
+         void discard_unloaded();
+ 
++        // Back to an earlier copy of this cache (a stretch whose path left the block), its time going on, so that the
++        // registers' ages stay comparable with the instruction's start
++        void restore(const reg_cache &earlier);
++
+         /**
+          * @brief       Map a guest register to host register.
+          * 
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index 51e87e032..318d89e8d 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -70,6 +70,7 @@ namespace eka2l1::arm::r12l1 {
+         bool known = false;
+         bool ends_block = true; ///< A branch, or a write of PC under no condition: what follows is another block's
+         bool conditional = false; ///< Its writes may not happen
++        bool valid = false; ///< (decoded: visit_session's look at the code ahead)
+     };
+ 
+     class visit_session {
+@@ -98,8 +99,12 @@ namespace eka2l1::arm::r12l1 {
+         bool region_exited_ = false; ///< The stretch's own path has left the block (an exit was emitted in it)
+         bool host_flags_clobbered_ = false; ///< The host flags don't hold the guest's (an access left them for the next)
+ 
+-        // The guest instruction being translated, for the register cache (begin_instruction)
++        // The guest instruction being translated, for the register cache (begin_instruction), and the block's ARM code
++        // as far as the look ahead has gone, decoded (index: words from the block's start)
+         instruction_regs instruction_regs_;
++        std::vector<arm_reg_usage> usage_ahead_;
++
++        bool arm_usage_at(const vaddress addr, arm_reg_usage &usage);
+ 
+         void open_region(common::cc_flags cc);
+         void close_region();
+@@ -133,8 +138,8 @@ namespace eka2l1::arm::r12l1 {
+         explicit visit_session(dashixiong_block *bro, translated_block *crr);
+         bool condition_passed(common::cc_flags cc, const bool force_end_last = false);
+ 
+-        // Before each guest instruction's translation: what the register cache is to know of it (ARM code; in Thumb
+-        // code the cache loads every destination, as before)
++        // Before each guest instruction's translation: what the register cache is to know of it and of the code after
++        // it (ARM code; in Thumb code the cache loads every destination and spills the least recently used register)
+         void begin_instruction(const vaddress addr, const std::uint32_t inst, const bool thumb);
+ 
+         common::armgen::arm_reg emit_address_lookup(common::armgen::arm_reg base, const bool for_read,
+diff --git a/src/emu/cpu/src/12l1r/reg_cache.cpp b/src/emu/cpu/src/12l1r/reg_cache.cpp
+index 079b5e186..4d4fbbde1 100644
+--- a/src/emu/cpu/src/12l1r/reg_cache.cpp
++++ b/src/emu/cpu/src/12l1r/reg_cache.cpp
+@@ -25,6 +25,7 @@
+ 
+ #include <algorithm>
+ #include <cstdlib>
++#include <cstring>
+ 
+ namespace eka2l1::arm::r12l1 {
+     // A lot of these code algorithm are heavily revised from PPSSPP. Thank you! <3 T_T
+@@ -122,6 +123,12 @@ namespace eka2l1::arm::r12l1 {
+         }
+     }
+ 
++    void reg_cache::begin_instruction() {
++        if (now_) {
++            now_->start_time = ++time_;
++        }
++    }
++
+     void reg_cache::discard_unloaded() {
+         if (!now_) {
+             return;
+@@ -146,6 +153,12 @@ namespace eka2l1::arm::r12l1 {
+         now_->unloaded = 0;
+     }
+ 
++    void reg_cache::restore(const reg_cache &earlier) {
++        const std::uint32_t time = time_;
++        *this = earlier;
++        time_ = std::max(time, time_);
++    }
++
+     bool reg_cache::load_gpr_to_host(common::armgen::arm_reg dest_reg, common::armgen::arm_reg source_guest_reg) {
+         if ((dest_reg < common::armgen::R0) || (dest_reg >= common::armgen::R15)) {
+             LOG_ERROR(CPU_12L1R, "Invalid register to load from!");
+@@ -307,13 +320,54 @@ namespace eka2l1::arm::r12l1 {
+         // There seems to be nothing unfortunately
+         // Try to discard some host register being used by a guest arm register
+         // This already exclude the PC register
+-        std::uint32_t least_use = 0xFFFFFFFF;
+         std::uint32_t least_use_index = 0xFFFFFFFF;
+ 
+-        for (std::uint32_t i = 0; i < 15; i++) {
+-            if ((least_use > guest_rf_arr[i].last_use_) && (guest_rf_arr[i].curr_location_ == GUEST_REGISTER_LOC_HOST_REG) && !guest_rf_arr[i].spill_lock_) {
+-                least_use = guest_rf_arr[i].last_use_;
+-                least_use_index = i;
++        // With the code ahead known (ARM code): not a register the instruction being translated has used while there
++        // are others (translations count on theirs staying put), and of the others the one read furthest ahead, or not
++        // at all (written whole first, or not read before the block ends); between equals a clean one, which needs no
++        // store, then the least recently used. EKA2L1_12L1R_SPILL=lru: the least recently used, as before.
++        static const bool spill_lru = []() {
++            const char *value = std::getenv("EKA2L1_12L1R_SPILL");
++            return value && (std::strcmp(value, "lru") == 0);
++        }();
++
++        if (now_ && now_->lookahead && !spill_lru) {
++            std::uint32_t best_distance = 0;
++            bool best_clean = false;
++            std::uint32_t best_use = 0;
++
++            for (std::uint32_t i = 0; i < 15; i++) {
++                const guest_register_info &info = guest_rf_arr[i];
++                if ((info.curr_location_ != GUEST_REGISTER_LOC_HOST_REG) || info.spill_lock_
++                    || (info.last_use_ >= now_->start_time)) {
++                    continue;
++                }
++
++                const std::uint32_t distance = now_->next_read[i];
++                const bool clean = !host_rf_arr[info.host_reg_].dirty_;
++
++                bool better = (least_use_index == 0xFFFFFFFF) || (distance > best_distance);
++                if (!better && (distance == best_distance)) {
++                    better = (clean && !best_clean) || ((clean == best_clean) && (info.last_use_ < best_use));
++                }
++
++                if (better) {
++                    least_use_index = i;
++                    best_distance = distance;
++                    best_clean = clean;
++                    best_use = info.last_use_;
++                }
++            }
++        }
++
++        if (least_use_index == 0xFFFFFFFF) {
++            std::uint32_t least_use = 0xFFFFFFFF;
++
++            for (std::uint32_t i = 0; i < 15; i++) {
++                if ((least_use > guest_rf_arr[i].last_use_) && (guest_rf_arr[i].curr_location_ == GUEST_REGISTER_LOC_HOST_REG) && !guest_rf_arr[i].spill_lock_) {
++                    least_use = guest_rf_arr[i].last_use_;
++                    least_use_index = i;
++                }
+             }
+         }
+ 
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index 57e18fed3..5b98efe0c 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -27,6 +27,8 @@
+ 
+ #include <algorithm>
+ #include <cstdlib>
++#include <cstring>
++#include <iterator>
+ 
+ namespace eka2l1::arm::r12l1 {
+     static void dashixiong_raise_exception_router(dashixiong_block *self, const exception_type exc,
+@@ -151,6 +153,15 @@ namespace eka2l1::arm::r12l1 {
+         return enabled;
+     }
+ 
++    // EKA2L1_12L1R_SPILL=lru: the register to spill is the least recently used (reg_cache), as before (measurements)
++    static bool spill_ahead_enabled() {
++        static const bool enabled = []() {
++            const char *value = std::getenv("EKA2L1_12L1R_SPILL");
++            return !value || (std::strcmp(value, "lru") != 0);
++        }();
++        return enabled;
++    }
++
+     namespace {
+         constexpr std::uint32_t reg_bit(const std::uint32_t reg) {
+             return 1u << reg;
+@@ -357,10 +368,41 @@ namespace eka2l1::arm::r12l1 {
+         }
+     }
+ 
++    // Instructions the choice of a register to spill looks ahead (reg_cache::allocate_or_spill)
++    static constexpr std::uint32_t REG_LOOKAHEAD = 32;
++
++    bool visit_session::arm_usage_at(const vaddress addr, arm_reg_usage &usage) {
++        const vaddress start = crr_block_->start_address();
++        if (addr < start) {
++            return false;
++        }
++
++        const std::size_t index = (addr - start) >> 2;
++        if (index >= usage_ahead_.size()) {
++            usage_ahead_.resize(index + 1);
++        }
++
++        arm_reg_usage &entry = usage_ahead_[index];
++        if (!entry.valid) {
++            std::uint32_t inst = 0;
++            if (!big_block_->read_code_word(addr, inst)) {
++                return false;
++            }
++
++            entry = decode_arm_reg_usage(inst);
++            entry.valid = true;
++        }
++
++        usage = entry;
++        return true;
++    }
++
+     void visit_session::begin_instruction(const vaddress addr, const std::uint32_t inst, const bool thumb) {
+         instruction_regs &now = instruction_regs_;
+         now.write_only = 0;
+         now.unloaded = 0;
++        now.lookahead = false;
++        reg_supplier_.begin_instruction();
+ 
+         if (thumb) {
+             return;
+@@ -372,6 +414,64 @@ namespace eka2l1::arm::r12l1 {
+         if (current.known && write_only_enabled()) {
+             now.write_only = current.writes & ~current.reads;
+         }
++
++        if (!spill_ahead_enabled()) {
++            return;
++        }
++
++        // When each guest register is read next. The instruction's own registers first (it reads or writes them now),
++        // then each later instruction's reads; a register written whole, under no condition, before any read is dead
++        // (NEVER_READ). The look stops where the block ends (registers not read by then: NEVER_READ, their store at the
++        // exit is due anyway), at code not understood (any register may be read there) or after REG_LOOKAHEAD
++        // instructions (the others: read further on, perhaps).
++        std::fill(std::begin(now.next_read), std::end(now.next_read), instruction_regs::NEVER_READ);
++
++        std::uint32_t settled = (current.reads | current.writes) & 0x7FFF;
++        for (std::uint32_t reg = 0; reg < 15; reg++) {
++            if (settled & (1u << reg)) {
++                now.next_read[reg] = 0;
++            }
++        }
++
++        bool ended = current.ends_block;
++        std::uint32_t distance = 1;
++        vaddress at = addr + 4;
++
++        for (; !ended && (distance < REG_LOOKAHEAD); distance++, at += 4) {
++            arm_reg_usage usage;
++            if (!arm_usage_at(at, usage)) {
++                // Code that can't be read: the block can't go on there
++                ended = true;
++                break;
++            }
++
++            const std::uint32_t reads = usage.reads & ~settled & 0x7FFF;
++            for (std::uint32_t reg = 0; reg < 15; reg++) {
++                if (reads & (1u << reg)) {
++                    now.next_read[reg] = static_cast<std::uint8_t>(distance);
++                }
++            }
++
++            settled |= reads;
++            if (!usage.known || usage.ends_block) {
++                ended = true;
++                break;
++            }
++
++            if (!usage.conditional) {
++                settled |= usage.writes;
++            }
++        }
++
++        if (!ended) {
++            for (std::uint32_t reg = 0; reg < 15; reg++) {
++                if (!(settled & (1u << reg))) {
++                    now.next_read[reg] = static_cast<std::uint8_t>(REG_LOOKAHEAD);
++                }
++            }
++        }
++
++        now.lookahead = true;
+     }
+ 
+     // The guest instructions of a block form stretches of one condition each. A conditional stretch is skipped by a
+@@ -458,7 +558,7 @@ namespace eka2l1::arm::r12l1 {
+             cpsr_ever_updated_ = cpsr_ever_updated_ || region_entry_cpsr_updated_;
+         } else {
+             // The stretch's path left the block: only the path that skipped it goes on, in the state of the start
+-            reg_supplier_ = region_entry_cache_;
++            reg_supplier_.restore(region_entry_cache_);
+             float_marker_ = region_entry_floats_;
+             cpsr_ever_updated_ = region_entry_cpsr_updated_;
+             host_flags_clobbered_ = false;

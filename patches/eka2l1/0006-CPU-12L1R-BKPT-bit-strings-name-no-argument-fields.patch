@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Mon, 26 Oct 2026 23:52:54 -0400
+Subject: [PATCH] CPU: 12L1R: BKPT bit strings name no argument fields
+
+arm_BKPT and thumb16_BKPT take no arguments, but their bit strings named
+the immediate (and the condition) as argument fields. The table builder
+then writes those fields' masks into a zero-length std::array, which GCC
+(14, for a 32-bit ARM host) proves undefined and replaces with a trap: the
+recompiler's decode table ended in an illegal instruction the first time
+guest code ran. The fields the handlers do not take are now marked as
+ignored bits.
+---
+ src/emu/cpu/include/cpu/12l1r/encoding/arm.inc     | 2 +-
+ src/emu/cpu/include/cpu/12l1r/encoding/thumb16.inc | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/encoding/arm.inc b/src/emu/cpu/include/cpu/12l1r/encoding/arm.inc
+index 5b0047c10..56a6734cf 100644
+--- a/src/emu/cpu/include/cpu/12l1r/encoding/arm.inc
++++ b/src/emu/cpu/include/cpu/12l1r/encoding/arm.inc
+@@ -71,7 +71,7 @@ INST(arm_TST_reg,       "TST (reg)",           "cccc00010001nnnn0000vvvvvrr0mmmm
+ INST(arm_TST_rsr,       "TST (rsr)",           "cccc00010001nnnn0000ssss0rr1mmmm") // all
+ 
+ // Exception Generating instructions
+-INST(arm_BKPT,          "BKPT",                "cccc00010010vvvvvvvvvvvv0111vvvv") // v5
++INST(arm_BKPT,          "BKPT",                "----00010010------------0111----") // v5
+ INST(arm_SVC,           "SVC",                 "cccc1111vvvvvvvvvvvvvvvvvvvvvvvv") // all
+ INST(arm_UDF,           "UDF",                 "111001111111------------1111----") // all
+ 
+diff --git a/src/emu/cpu/include/cpu/12l1r/encoding/thumb16.inc b/src/emu/cpu/include/cpu/12l1r/encoding/thumb16.inc
+index 6a06faff2..64dbe0f1d 100644
+--- a/src/emu/cpu/include/cpu/12l1r/encoding/thumb16.inc
++++ b/src/emu/cpu/include/cpu/12l1r/encoding/thumb16.inc
+@@ -78,7 +78,7 @@ INST(thumb16_POP,            "POP",                      "1011110Pxxxxxxxx"), //
+ //INST(thumb16_REV,            "REV",                      "1011101000mmmddd"), // v6
+ //INST(thumb16_REV16,          "REV16",                    "1011101001mmmddd"), // v6
+ //INST(thumb16_REVSH,          "REVSH",                    "1011101011mmmddd"), // v6
+-INST(thumb16_BKPT,           "BKPT",                     "10111110xxxxxxxx"), // v5
++INST(thumb16_BKPT,           "BKPT",                     "10111110--------"), // v5
+ 
+ // Store/Load multiple registers
+ INST(thumb16_STMIA,          "STMIA",                    "11000nnnxxxxxxxx"),

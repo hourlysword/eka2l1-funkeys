@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Tue, 27 Oct 2026 09:52:18 -0400
+Subject: [PATCH] FunKey: frontend: the game's files are flushed before the
+ teardown
+
+A normal quit (the Menu button, the end of a timed run) stops the
+guest, then tears the system down, and only the process exit flushed
+the stdio streams the guest's files are. One run in about 30 stop tests
+crashed in the teardown (a segmentation fault, not reproduced since),
+and a crash there would have lost whatever the game had written but not
+yet flushed. Every stream is now flushed as soon as the OS thread has
+ended, as the power-off path already does.
+---
+ src/emu/funkey/src/state.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/emu/funkey/src/state.cpp b/src/emu/funkey/src/state.cpp
+index 6e446e62b..b342bd407 100755
+--- a/src/emu/funkey/src/state.cpp
++++ b/src/emu/funkey/src/state.cpp
+@@ -478,6 +478,10 @@ namespace eka2l1::funkey {
+             os_thread.join();
+         }
+ 
++        // No guest code runs any more. The game's files are stdio streams: flushed now, what the game wrote does not
++        // depend on the teardown below finishing (one crash in it was seen in about 30 stop tests).
++        std::fflush(nullptr);
++
+         // The kernel's teardown still talks to the drivers (audio streams closed, bitmaps destroyed): the system
+         // goes first, the drivers after it.
+         symsys.reset();

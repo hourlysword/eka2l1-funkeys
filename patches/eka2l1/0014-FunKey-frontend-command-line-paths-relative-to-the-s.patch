@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Tue, 27 Oct 2026 08:11:24 -0400
+Subject: [PATCH] FunKey: frontend: command-line paths relative to the starting
+ directory
+
+The emulator enters its data directory (stage_one) before it reads the
+game card, the ROM or the RPKG, and writes the screenshot there: a
+relative --game, --install-rom, --rpkg, --screenshot or --data was
+taken relative to the data directory instead of where the emulator was
+started. "--game rom/game-a" failed with "Unable to open archive
+rom/game-a". They are now made absolute first.
+---
+ src/emu/funkey/src/main.cpp | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/src/emu/funkey/src/main.cpp b/src/emu/funkey/src/main.cpp
+index 2b25fbbc6..8b00be0f4 100755
+--- a/src/emu/funkey/src/main.cpp
++++ b/src/emu/funkey/src/main.cpp
+@@ -62,6 +62,14 @@ namespace {
+     // Set by the Menu key (and the run limits): end the main loop.
+     std::atomic<bool> signal_quit{ false };
+ 
++    // A path given relative to where the emulator was started, made absolute: the emulator works in its data
++    // directory, which it enters before it reads the game card or the ROM.
++    void make_absolute(std::string &path, const std::string &start_dir) {
++        if (!path.empty() && (path[0] != '/') && !start_dir.empty()) {
++            path = start_dir + ((start_dir.back() == '/') ? "" : "/") + path;
++        }
++    }
++
+     void usage() {
+         std::fprintf(stderr,
+             "usage: eka2l1_funkey [options]\n"
+@@ -237,6 +245,14 @@ int main(int argc, char **argv) {
+         return 2;
+     }
+ 
++    std::string start_dir;
++    if (common::get_current_directory(start_dir)) {
++        for (std::string *path : { &state.opts.data_dir, &state.opts.game_path, &state.opts.rom_path,
++                 &state.opts.rpkg_path, &state.opts.screenshot_path }) {
++            make_absolute(*path, start_dir);
++        }
++    }
++
+     if (!state.stage_one()) {
+         return 1;
+     }

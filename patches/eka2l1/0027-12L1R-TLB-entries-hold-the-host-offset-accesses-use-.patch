@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Wed, 28 Oct 2026 20:37:33 -0400
+Subject: [PATCH] 12L1R: TLB entries hold the host offset; accesses use it as a
+ register offset
+
+A TLB entry kept the host address of its page, so a guest access added
+the page offset (UBFX and ADD) to it, zeroed the result on a miss (MOVNE),
+and compared it with zero before branching. Entries now keep the host
+address minus the guest page address, so that the guest address plus the
+entry's value is the host address. A single load or store looks up the
+entry (emit_address_offset_lookup), branches to its slow path on the tag
+compare itself, and does [guest address, offset] with a register offset:
+four instructions fewer an access. emit_address_lookup, which LDM/STM
+chains still use, adds the offset to the address and keeps its contract.
+The C++ lookup follows the new field; an empty slot's tags match no page,
+so it no longer tests the host pointer.
+---
+ src/emu/cpu/include/cpu/12l1r/tlb.h           | 16 ++---
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |  3 +
+ src/emu/cpu/src/12l1r/visit_session.cpp       | 65 +++++++++++++------
+ 3 files changed, 54 insertions(+), 30 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/tlb.h b/src/emu/cpu/include/cpu/12l1r/tlb.h
+index 2d9b66531..af9cf97c3 100644
+--- a/src/emu/cpu/include/cpu/12l1r/tlb.h
++++ b/src/emu/cpu/include/cpu/12l1r/tlb.h
+@@ -36,13 +36,15 @@ namespace eka2l1::arm::r12l1 {
+         vaddress write_addr;
+         vaddress execute_addr;
+ 
+-        std::uint8_t *host_base;
++        // The host address of the page minus its guest address: a guest address in the page plus this is its host
++        // address (modulo the pointer width), so the recompiled code can use it as a load or store's register offset.
++        std::uintptr_t host_offset;
+ 
+         explicit tlb_entry()
+             : read_addr(TLB_INVALID_ADDR)
+             , write_addr(TLB_INVALID_ADDR)
+             , execute_addr(TLB_INVALID_ADDR)
+-            , host_base(nullptr) {
++            , host_offset(0) {
+         }
+     };
+ 
+@@ -74,7 +76,7 @@ namespace eka2l1::arm::r12l1 {
+             const vaddress addr_normed = addr & ~page_mask;
+ 
+             tlb_entry &entry = entries[tlb_index];
+-            entry.host_base = host - addr_mod;
++            entry.host_offset = reinterpret_cast<std::uintptr_t>(host - addr_mod) - static_cast<std::uintptr_t>(addr_normed);
+ 
+             if (perm & prot_read) {
+                 entry.read_addr = addr_normed;
+@@ -114,13 +116,9 @@ namespace eka2l1::arm::r12l1 {
+ 
+             tlb_entry &entry = entries[tlb_index];
+ 
+-            if (!entry.host_base) {
+-                return nullptr;
+-            }
+-
++            // An empty slot's tags (TLB_INVALID_ADDR) equal no page address, so only a filled slot can match.
+             if ((entry.read_addr == addr_normed) || (entry.write_addr == addr_normed) || (entry.execute_addr == addr_normed)) {
+-                const std::size_t addr_mod = addr & page_mask;
+-                return entry.host_base + addr_mod;
++                return reinterpret_cast<std::uint8_t *>(entry.host_offset + static_cast<std::uintptr_t>(addr));
+             }
+ 
+             // TLB miss
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index 0028404cb..f2927bed9 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -81,6 +81,9 @@ namespace eka2l1::arm::r12l1 {
+         common::armgen::arm_reg emit_address_lookup(common::armgen::arm_reg base, const bool for_read,
+             std::uint8_t **lookup_route = nullptr);
+ 
++        // For a single access: the page's host offset in the returned register, the hit (EQ) or miss (NE) in the flags
++        common::armgen::arm_reg emit_address_offset_lookup(common::armgen::arm_reg base, const bool for_read);
++
+         bool emit_memory_access_chain(common::armgen::arm_reg base, reg_list guest_list, bool add,
+             bool before, bool writeback, bool load, int reg_type = ACCESS_CHAIN_REG_TYPE_GPR);
+ 
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index 023981ce4..d28654b14 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -182,11 +182,10 @@ namespace eka2l1::arm::r12l1 {
+         big_block_->LDR(final_addr, ALWAYS_SCRATCH1, offset_to_load);
+         big_block_->CMP(final_addr, common::armgen::operand2(ALWAYS_SCRATCH2, common::armgen::ST_LSL, CPAGE_BITS));
+ 
+-        // A hit: the host page plus the offset in it. A miss: 0, for the caller's slow path. No branches.
++        // A hit: the guest address plus the page's host offset. A miss: 0, for the caller's slow path. No branches.
+         big_block_->set_cc(common::CC_EQ);
+-        big_block_->LDR(final_addr, ALWAYS_SCRATCH1, offsetof(tlb_entry, host_base));
+-        big_block_->UBFX(ALWAYS_SCRATCH2, base, 0, CPAGE_BITS);
+-        big_block_->ADD(final_addr, final_addr, ALWAYS_SCRATCH2);
++        big_block_->LDR(final_addr, ALWAYS_SCRATCH1, offsetof(tlb_entry, host_offset));
++        big_block_->ADD(final_addr, final_addr, base);
+         big_block_->set_cc(common::CC_NEQ);
+         big_block_->MOV(final_addr, 0);
+         big_block_->set_cc(common::CC_AL);
+@@ -194,6 +193,27 @@ namespace eka2l1::arm::r12l1 {
+         return final_addr;
+     }
+ 
++    common::armgen::arm_reg visit_session::emit_address_offset_lookup(common::armgen::arm_reg base, const bool for_read) {
++        const std::uint32_t offset_to_load = (for_read) ? offsetof(tlb_entry, read_addr) : offsetof(tlb_entry, write_addr);
++        common::armgen::arm_reg offset_reg = reg_supplier_.scratch();
++
++        // The lookup of emit_address_lookup, for a single access: it leaves the page's host offset in a register, for
++        // the load or store to use as its register offset ([guest address, offset] is the host address), and the hit
++        // or miss in the flags: EQ a hit, NE a miss. The address isn't added and a miss isn't zeroed: two instructions
++        // fewer, and the caller branches on the compare itself.
++        big_block_->UBFX(ALWAYS_SCRATCH1, base, CPAGE_BITS, TLB_LOOKUP_BIT_COUNT);
++        big_block_->MOVI2R(offset_reg, reinterpret_cast<std::uint32_t>(big_block_->tlb_entries()));
++        big_block_->ADD(ALWAYS_SCRATCH1, offset_reg, common::armgen::operand2(ALWAYS_SCRATCH1, common::armgen::ST_LSL, 4));
++        big_block_->LSR(ALWAYS_SCRATCH2, base, CPAGE_BITS);
++        big_block_->LDR(offset_reg, ALWAYS_SCRATCH1, offset_to_load);
++        big_block_->CMP(offset_reg, common::armgen::operand2(ALWAYS_SCRATCH2, common::armgen::ST_LSL, CPAGE_BITS));
++        big_block_->set_cc(common::CC_EQ);
++        big_block_->LDR(offset_reg, ALWAYS_SCRATCH1, offsetof(tlb_entry, host_offset));
++        big_block_->set_cc(common::CC_AL);
++
++        return offset_reg;
++    }
++
+     static constexpr std::uint32_t NZCVQ_FLAG_MASK = 0b11111 << 27;
+ 
+     void visit_session::emit_fpscr_save() {
+@@ -677,8 +697,10 @@ namespace eka2l1::arm::r12l1 {
+             emit_base_mod();
+         }
+ 
+-        common::armgen::arm_reg host_base_addr = emit_address_lookup(base_mapped, read);
+-        if (host_base_addr == common::armgen::INVALID_REG) {
++        // The page's host offset in a register, the hit or miss in the flags. The target mapping below emits no
++        // flag-setting code (loads, stores, moves), so the branch to the slow path still sees the lookup's compare.
++        common::armgen::arm_reg host_offset_reg = emit_address_offset_lookup(base_mapped, read);
++        if (host_offset_reg == common::armgen::INVALID_REG) {
+             LOG_ERROR(CPU_12L1R, "Failed to get host base address register");
+             return false;
+         }
+@@ -718,36 +740,36 @@ namespace eka2l1::arm::r12l1 {
+             }
+         }
+ 
+-        big_block_->CMP(host_base_addr, 0);
+-        const common::armgen::fixup_branch to_slow_path = big_block_->B_CC(common::CC_EQ);
++        const common::armgen::fixup_branch to_slow_path = big_block_->B_CC(common::CC_NEQ);
+ 
+         if (read) {
+             switch (bit_count) {
+             case 8:
+                 if (is_signed)
+-                    big_block_->LDRSB(target_mapped, host_base_addr, 0, true, true, false);
++                    big_block_->LDRSB(target_mapped, base_mapped, common::armgen::operand2(host_offset_reg), true, true, false);
+                 else
+-                    big_block_->LDRB(target_mapped, host_base_addr, 0, true, true, false);
++                    big_block_->LDRB(target_mapped, base_mapped, common::armgen::operand2(host_offset_reg), true, true, false);
+ 
+                 break;
+ 
+             case 16:
+                 if (is_signed)
+-                    big_block_->LDRSH(target_mapped, host_base_addr, 0, true, true, false);
++                    big_block_->LDRSH(target_mapped, base_mapped, common::armgen::operand2(host_offset_reg), true, true, false);
+                 else
+-                    big_block_->LDRH(target_mapped, host_base_addr, 0, true, true, false);
++                    big_block_->LDRH(target_mapped, base_mapped, common::armgen::operand2(host_offset_reg), true, true, false);
+ 
+                 break;
+ 
+             case 32:
+-                big_block_->LDR(target_mapped, host_base_addr, 0, true, true, false);
++                big_block_->LDR(target_mapped, base_mapped, common::armgen::operand2(host_offset_reg), true, true, false);
+                 break;
+ 
+             // ARM requires you to have two consecutive registers on LDRD.
+             // So it's just better to use two LDRs, our register mapping maybe nuts
+             case 64:
+-                big_block_->LDR(target_mapped, host_base_addr, 0, true, true, false);
+-                big_block_->LDR(target_mapped_2, host_base_addr, 4, true, true, false);
++                big_block_->ADD(host_offset_reg, host_offset_reg, base_mapped);
++                big_block_->LDR(target_mapped, host_offset_reg, 0, true, true, false);
++                big_block_->LDR(target_mapped_2, host_offset_reg, 4, true, true, false);
+                 break;
+ 
+             default:
+@@ -757,22 +779,23 @@ namespace eka2l1::arm::r12l1 {
+         } else {
+             switch (bit_count) {
+             case 8:
+-                big_block_->STRB(target_mapped, host_base_addr, 0, true, true, false);
++                big_block_->STRB(target_mapped, base_mapped, common::armgen::operand2(host_offset_reg), true, true, false);
+                 break;
+ 
+             case 16:
+-                big_block_->STRH(target_mapped, host_base_addr, 0, true, true, false);
++                big_block_->STRH(target_mapped, base_mapped, common::armgen::operand2(host_offset_reg), true, true, false);
+                 break;
+ 
+             case 32:
+-                big_block_->STR(target_mapped, host_base_addr, 0, true, true, false);
++                big_block_->STR(target_mapped, base_mapped, common::armgen::operand2(host_offset_reg), true, true, false);
+                 break;
+ 
+             // ARM requires you to have two consecutive registers on LDRD.
+             // So it's just better to use two LDRs, our register mapping maybe nuts
+             case 64:
+-                big_block_->STR(target_mapped, host_base_addr, 0, true, true, false);
+-                big_block_->STR(target_mapped_2, host_base_addr, 4, true, true, false);
++                big_block_->ADD(host_offset_reg, host_offset_reg, base_mapped);
++                big_block_->STR(target_mapped, host_offset_reg, 0, true, true, false);
++                big_block_->STR(target_mapped_2, host_offset_reg, 4, true, true, false);
+                 break;
+ 
+             default:
+@@ -936,7 +959,7 @@ namespace eka2l1::arm::r12l1 {
+             reg_supplier_.release_spill_lock(base);
+         }
+ 
+-        reg_supplier_.done_scratching_this(host_base_addr);
++        reg_supplier_.done_scratching_this(host_offset_reg);
+ 
+         if (base_backup != common::armgen::INVALID_REG) {
+             reg_supplier_.done_scratching_this(base_backup);

@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Tue, 27 Oct 2026 01:20:39 -0400
+Subject: [PATCH] Common: the ARM code block poisons only the code it has
+ written
+
+armx_codeblock::poision_memory() filled the region from the offset to
+its end with a trap byte. 12L1R's region is 32 MB, and the kernel clears
+the instruction cache when it starts, so all 32 MB became resident for
+the whole run before a single block was compiled. On the FunKey S (one
+Cortex-A7, about 46 MB free) that is most of the memory there is: in
+the test VM the emulator held 51-55 MB of anonymous memory with
+Game A running.
+
+Code is appended to the region, so nothing past the code pointer has
+been written since the last clear: only [offset, code pointer) is
+poisoned now, and the untouched rest stays unbacked.
+---
+ src/emu/common/src/armemitter.cpp | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/emu/common/src/armemitter.cpp b/src/emu/common/src/armemitter.cpp
+index 71d34f3be..6191ef168 100644
+--- a/src/emu/common/src/armemitter.cpp
++++ b/src/emu/common/src/armemitter.cpp
+@@ -3106,8 +3106,14 @@ namespace eka2l1::common::armgen {
+     // Always clear code space with breakpoints, so that if someone accidentally executes
+     // uninitialized, it just breaks into the debugger.
+     void armx_codeblock::poision_memory(int offset) {
+-        // TODO: this isn't right for ARM!
+-        memset(region + offset, 0xCC, region_size - offset);
++        // Only what was written since the last clear: code is appended, so nothing past the code pointer has been.
++        // Filling the whole region made all of it resident (12L1R's 32 MB, at the first cache flush, which the
++        // kernel does when it starts), on hosts where that is most of the memory there is.
++        std::uint8_t *const start = region + offset;
++        std::uint8_t *const written_end = const_cast<std::uint8_t *>(get_code_pointer());
++        if (written_end > start) {
++            memset(start, 0xCC, written_end - start);
++        }
+         reset_codeptr(offset);
+     }
+ }
+\ No newline at end of file

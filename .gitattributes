@@ -1,0 +1,3 @@
+# Everything here is used on Linux (WSL, the test VM, the console): text files stay LF in every checkout, whatever
+# core.autocrlf says. Listing extensions is not enough: the VM's stand-in tools in scripts/vm/sbin have none.
+* text=auto eol=lf

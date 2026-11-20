@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Wed, 28 Oct 2026 22:07:31 -0400
+Subject: [PATCH] Timing: the guest's clock stands still while the emulation is
+ paused
+
+ntimer::set_paused() only held back the timer events; the teletimer went on
+counting host time, so after a pause every timer that fell due meanwhile
+fired at once and the guest's tick counts and time of day jumped by the
+pause (a game saw one frame as long as the pause). The teletimer now has
+pause() and resume(), which set_paused() calls.
+
+The clock is one atomic word (the host time it counts from, or the time it
+stands at with the top bit set), so the threads that read it while another
+pauses it never see half of a change; changes are made under a lock.
+stop() is a pause, and nanoseconds() is microseconds() * 1000 (it used to
+subtract a microsecond start from a nanosecond clock).
+---
+ src/emu/common/include/common/time.h |  7 ++++
+ src/emu/common/src/time.cpp          | 51 ++++++++++++++++++++--------
+ src/emu/kernel/src/timing.cpp        |  7 +++-
+ 3 files changed, 50 insertions(+), 15 deletions(-)
+
+diff --git a/src/emu/common/include/common/time.h b/src/emu/common/include/common/time.h
+index 25ee94fe1..6e305dbaf 100644
+--- a/src/emu/common/include/common/time.h
++++ b/src/emu/common/include/common/time.h
+@@ -91,6 +91,13 @@ namespace eka2l1::common {
+         virtual void start() = 0;
+         virtual void stop() = 0;
+ 
++        /**
++         * @brief Stop the clock where it is until resume(): no time passes for it meanwhile (the emulation paused).
++         * Other threads may read the clock meanwhile.
++         */
++        virtual void pause() = 0;
++        virtual void resume() = 0;
++
+         virtual bool set_target_frequency(const std::uint32_t freq) = 0;
+ 
+         virtual std::uint64_t ticks() = 0;
+diff --git a/src/emu/common/src/time.cpp b/src/emu/common/src/time.cpp
+index e04700fcd..dbdf37690 100644
+--- a/src/emu/common/src/time.cpp
++++ b/src/emu/common/src/time.cpp
+@@ -21,7 +21,9 @@
+  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <atomic>
+ #include <chrono>
++#include <mutex>
+ #include <common/algorithm.h>
+ #include <common/platform.h>
+ #include <common/time.h>
+@@ -164,27 +166,51 @@ namespace eka2l1::common {
+         return "UTC";
+     }
+ 
++    // The clock is one atomic word, so that the threads reading it never see half of a change: running, the host
++    // time it counts from (its microseconds are now minus that); stopped or paused, the microseconds it stands at,
++    // with the top bit set. The changes are made under a lock.
+     struct basic_teletimer_micro : public teletimer {
+-        std::uint64_t start_;
+-        std::uint64_t end_;
++        static constexpr std::uint64_t STANDING = 1ULL << 63;
++
++        std::atomic<std::uint64_t> state_;
++        std::mutex lock_;
+ 
+         std::uint32_t target_freq_;
+ 
+     public:
+         explicit basic_teletimer_micro(const std::uint32_t freq)
+-            : target_freq_(freq) {
++            : state_(STANDING)
++            , target_freq_(freq) {
+         }
+ 
+         ~basic_teletimer_micro() override {
+         }
+ 
+         void start() override {
+-            start_ = get_current_utc_time_in_microseconds_since_epoch();
+-            end_ = 0;
++            const std::lock_guard<std::mutex> guard(lock_);
++            state_.store(get_current_utc_time_in_microseconds_since_epoch(), std::memory_order_relaxed);
+         }
+ 
+         void stop() override {
+-            end_ = get_current_utc_time_in_microseconds_since_epoch();
++            pause();
++        }
++
++        void pause() override {
++            const std::lock_guard<std::mutex> guard(lock_);
++            const std::uint64_t state = state_.load(std::memory_order_relaxed);
++
++            if (!(state & STANDING)) {
++                state_.store((get_current_utc_time_in_microseconds_since_epoch() - state) | STANDING, std::memory_order_relaxed);
++            }
++        }
++
++        void resume() override {
++            const std::lock_guard<std::mutex> guard(lock_);
++            const std::uint64_t state = state_.load(std::memory_order_relaxed);
++
++            if (state & STANDING) {
++                state_.store(get_current_utc_time_in_microseconds_since_epoch() - (state & ~STANDING), std::memory_order_relaxed);
++            }
+         }
+ 
+         bool set_target_frequency(const std::uint32_t freq) override {
+@@ -197,19 +223,16 @@ namespace eka2l1::common {
+         }
+ 
+         std::uint64_t microseconds() override {
+-            if (end_ == 0) {
+-                return get_current_utc_time_in_microseconds_since_epoch() - start_;
++            const std::uint64_t state = state_.load(std::memory_order_relaxed);
++            if (state & STANDING) {
++                return state & ~STANDING;
+             }
+ 
+-            return end_ - start_;
++            return get_current_utc_time_in_microseconds_since_epoch() - state;
+         }
+ 
+         std::uint64_t nanoseconds() override {
+-            if (end_ == 0) {
+-                return get_current_utc_time_in_nanoseconds_since_epoch() - start_;
+-            }
+-
+-            return end_ - start_;
++            return microseconds() * 1000;
+         }
+     };
+ 
+diff --git a/src/emu/kernel/src/timing.cpp b/src/emu/kernel/src/timing.cpp
+index 21c9495b4..377698c13 100644
+--- a/src/emu/kernel/src/timing.cpp
++++ b/src/emu/kernel/src/timing.cpp
+@@ -290,7 +290,12 @@ namespace eka2l1 {
+         should_paused_ = should_pause;
+ 
+         if (last_state != should_pause) {
+-            if (should_pause == false) {
++            // The guest's clock stands still while paused: its timers, tick counts and time of day go on from where
++            // they were, instead of jumping by the pause (a game would see one very long frame).
++            if (should_pause) {
++                teletimer_->pause();
++            } else {
++                teletimer_->resume();
+                 pause_evt_.set();
+             }
+         }

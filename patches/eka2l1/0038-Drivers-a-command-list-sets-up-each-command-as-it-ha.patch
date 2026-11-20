@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Thu, 29 Oct 2026 10:58:11 -0400
+Subject: [PATCH] Drivers: a command list sets up each command as it hands it
+ out
+
+A graphics command builder reserves room for 12800 commands, and the
+array's construction cleared every one of them: 1.2 MB written for each
+list built, of which a screen redraw uses a few dozen commands. With musl
+an allocation that size is mapped from the kernel and unmapped again when
+freed, so each list also took 300 page faults, every page zeroed by the
+kernel before the constructors wrote it again. On the FunKey that was two
+or three lists a frame (the window server's redraw, the frontend's
+present, a window's own drawing): about 8,300 page faults a second.
+
+The array is now storage only, and retrieve_next() constructs each command
+as it hands it out, cleared as before. reset_list() frees it with delete[]
+as the other places do.
+---
+ src/emu/drivers/include/drivers/driver.h | 13 ++++++++++---
+ src/emu/drivers/include/drivers/itc.h    |  2 +-
+ 2 files changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/src/emu/drivers/include/drivers/driver.h b/src/emu/drivers/include/drivers/driver.h
+index 4bf1fe8e4..52ed3ad78 100644
+--- a/src/emu/drivers/include/drivers/driver.h
++++ b/src/emu/drivers/include/drivers/driver.h
+@@ -23,6 +23,7 @@
+ #include <cstdint>
+ #include <condition_variable>
+ #include <mutex>
++#include <new>
+ 
+ namespace eka2l1 {
+     class graphics_driver;
+@@ -78,8 +79,8 @@ namespace eka2l1::drivers {
+                 renew();
+             }
+ 
+-            command *res = base_ + size_;
+-            res->status_ = nullptr;
++            // Set up as it is handed out, cleared as the array's construction used to (see renew())
++            command *res = new (base_ + size_) command();
+ 
+             size_++;
+ 
+@@ -92,7 +93,13 @@ namespace eka2l1::drivers {
+             }
+             // NOTE: After command all iterated, the base will be deleted.
+             // No memory leak!
+-            base_ = new command[max_cap_];
++            //
++            // Storage only: retrieve_next() sets up each command when it hands it out. Constructing them all here
++            // wrote the whole array, 1.2 MB for a builder's 12800 commands, for every list built: with musl an
++            // allocation that size is new pages from the kernel each time, each one faulted in and zeroed, then
++            // written again, two or three lists a frame. Freed with delete[] like before (command is trivially
++            // destructible, so the array has no cookie).
++            base_ = static_cast<command *>(::operator new[](max_cap_ * sizeof(command)));
+             size_ = 0;
+         }
+     };
+diff --git a/src/emu/drivers/include/drivers/itc.h b/src/emu/drivers/include/drivers/itc.h
+index 1f2662b1f..9de4fa2a2 100644
+--- a/src/emu/drivers/include/drivers/itc.h
++++ b/src/emu/drivers/include/drivers/itc.h
+@@ -246,7 +246,7 @@ namespace eka2l1::drivers {
+         }
+ 
+         void reset_list() {
+-            delete list_.base_;
++            delete[] list_.base_;
+ 
+             list_.size_ = 0;
+             list_.base_ = nullptr;

@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Fri, 30 Oct 2026 22:33:05 -0400
+Subject: [PATCH] 12L1R: an access's address in its base or R0, not in a
+ register of the cache's
+
+A single load or store without writeback put its address in a scratch
+register of the cache's unless its target could take it, spilling guest
+registers in busy code, and copied the base for an access with no offset. An
+access with no offset now looks its base register up itself, locked till the
+access's end. Any other address goes into R0 (ALWAYS_SCRATCH1), which the
+flat TLB's lookup leaves alone: nothing between the address and the access
+uses R0, and the slow path stores the PC through R14 before it reads the
+address. A 64-bit access, or one into a host register, takes a register of
+the cache's as before. EKA2L1_12L1R_ACCESS_ADDR=0 takes one for every
+address, as before.
+---
+ src/emu/cpu/include/cpu/12l1r/block_gen.h |  3 ++
+ src/emu/cpu/src/12l1r/block_gen.cpp       |  5 +++
+ src/emu/cpu/src/12l1r/visit_session.cpp   | 47 +++++++++++++++++++++--
+ 3 files changed, 51 insertions(+), 4 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/block_gen.h b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+index bb16319a1..76dccaef5 100644
+--- a/src/emu/cpu/include/cpu/12l1r/block_gen.h
++++ b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+@@ -94,6 +94,9 @@ namespace eka2l1::arm::r12l1 {
+         void edit_block_links(translated_block *dest, bool unlink = false);
+ 
+         void emit_pc_flush(const address current_pc);
++
++        // The same through another register than ALWAYS_SCRATCH1
++        void emit_pc_flush(const address current_pc, common::armgen::arm_reg temp);
+         void emit_pc_write_exchange(common::armgen::arm_reg pc_reg);
+         void emit_pc_write(common::armgen::arm_reg pc_reg);
+         void emit_cycles_count_add(const std::uint32_t num);
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index eba26eed0..2d6ce204a 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -826,6 +826,11 @@ namespace eka2l1::arm::r12l1 {
+         emit_pc_flush_with_this_emitter(this, current_pc);
+     }
+ 
++    void dashixiong_block::emit_pc_flush(const address current_pc, common::armgen::arm_reg temp) {
++        MOVI2R(temp, current_pc);
++        STR(temp, CORE_STATE_REG, offsetof(core_state, gprs_[15]));
++    }
++
+     void dashixiong_block::emit_cpsr_save() {
+         STR(CPSR_REG, CORE_STATE_REG, offsetof(core_state, cpsr_));
+     }
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index d67613d6b..5e55989cd 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -172,6 +172,16 @@ namespace eka2l1::arm::r12l1 {
+         return enabled;
+     }
+ 
++    // EKA2L1_12L1R_ACCESS_ADDR=0: a single access's address, when not in its target, copied or computed into a register
++    // of the cache's, as before (measurements)
++    static bool access_addr_enabled() {
++        static const bool enabled = []() {
++            const char *value = std::getenv("EKA2L1_12L1R_ACCESS_ADDR");
++            return !value || (value[0] != '0');
++        }();
++        return enabled;
++    }
++
+     namespace {
+         constexpr std::uint32_t reg_bit(const std::uint32_t reg) {
+             return 1u << reg;
+@@ -1805,12 +1815,24 @@ namespace eka2l1::arm::r12l1 {
+         // the base nor the offset register: reg_cache::write_only): no register taken from the cache for it, and none
+         // spilled to free one
+         const bool access_regs = access_regs_enabled();
++        const bool access_addr = access_regs && access_addr_enabled();
++        const bool zero_offset = access_addr && (op2.get_type() == common::armgen::TYPE_IMM) && (op2.Imm12() == 0);
+         const bool address_in_target = access_regs && read && !writeback && (base != common::armgen::R15)
+             && !is_target_host_reg && (target != common::armgen::R15) && (bit_count != 64)
+-            && reg_supplier_.write_only(target);
++            && !zero_offset && reg_supplier_.write_only(target);
+         bool target_locked = false;
+ 
+-        if ((!writeback) && (base != common::armgen::R15)) {
++        // Where the address is when it is neither in a register of the cache's taken for it nor in the target: the
++        // base register itself, or R0
++        bool address_is_base = false;
++        bool address_in_r0 = false;
++
++        if ((!writeback) && (base != common::armgen::R15) && zero_offset) {
++            // [rn] without writeback: the base register is the address, locked till the access's end. No copy, and no
++            // register taken for one.
++            base_modified = true;
++            address_is_base = true;
++        } else if ((!writeback) && (base != common::armgen::R15)) {
+             // The address goes into a scratch register, the base register untouched. Without writeback the access is
+             // pre-indexed (a post-indexed one writes back), so the offset is added on the way: one instruction, not a
+             // copy and an add.
+@@ -1823,6 +1845,16 @@ namespace eka2l1::arm::r12l1 {
+                 }
+             }
+ 
++            // Otherwise R0 (ALWAYS_SCRATCH1), which nothing uses from here to the access: the lookup leaves it alone
++            // (the host offset in ALWAYS_SCRATCH2), the target's mapping loads and stores guest registers through
++            // CORE_STATE_REG, and the slow path flushes the PC through ALWAYS_SCRATCH2 before it reads the address.
++            // Not for a 64-bit access, whose slow path parks the second register in R0, nor a host register's.
++            if ((scratch_base == common::armgen::INVALID_REG) && access_addr && !is_target_host_reg
++                && (bit_count != 64)) {
++                scratch_base = ALWAYS_SCRATCH1;
++                address_in_r0 = true;
++            }
++
+             if (scratch_base == common::armgen::INVALID_REG) {
+                 scratch_base = reg_supplier_.scratch();
+             }
+@@ -1973,8 +2005,13 @@ namespace eka2l1::arm::r12l1 {
+                                 target_mapped, target_mapped_2, access_pc]() {
+             big_block_->set_jump_target(to_slow_path);
+ 
+-            // The access's PC, for a guest exception the call may raise (R0 is free: always scratch)
+-            big_block_->emit_pc_flush(access_pc);
++            // The access's PC, for a guest exception the call may raise: through R0 (always scratch), or, with the
++            // address in R0, through ALWAYS_SCRATCH2 (the host offset's, of no use here)
++            if (base_mapped == ALWAYS_SCRATCH1) {
++                big_block_->emit_pc_flush(access_pc, ALWAYS_SCRATCH2);
++            } else {
++                big_block_->emit_pc_flush(access_pc);
++            }
+ 
+             // Here we fallback to old friend. hmmmm
+             // Calculate the address
+@@ -2138,6 +2175,8 @@ namespace eka2l1::arm::r12l1 {
+         if (target_locked) {
+             // The address was in the target, which holds the loaded value now
+             reg_supplier_.release_spill_lock(target);
++        } else if (address_is_base || address_in_r0) {
++            // Neither a scratch register of the cache's (the base's lock goes above)
+         } else if ((((!writeback) && (base != common::armgen::R15))) || (base == common::armgen::R15)) {
+             reg_supplier_.done_scratching_this(base_mapped);
+         }

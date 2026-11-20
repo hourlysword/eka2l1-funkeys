@@ -1,0 +1,616 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Tue, 27 Oct 2026 01:20:40 -0400
+Subject: [PATCH] Drivers: an ALSA audio driver that mixes the streams itself
+
+For Linux devices whose ALSA device plays one stream at a time, such as
+the FunKey S: FunKey-OS's default device is a route plugin straight on
+the codec, with no dmix, so cubeb's second stream fails to open ("Error
+trying to initialize cubeb stream!", seen with Game A in the FunKey
+test VM) and that game's sound is lost.
+
+The driver opens one PCM (16-bit stereo, 44.1 kHz, an 80 ms buffer),
+and a mixer thread pulls every playing stream from its callback,
+resamples it (linear) to the device's rate, mixes it with the stream's
+and the master volume, and writes the mix; the blocking write paces the
+thread. Callbacks run under the driver's lock, so stop() returns once a
+callback in progress is over, as cubeb's does; the write runs outside
+it. A short callback ends its stream once what it gave has been mixed,
+then the drained callback runs. Positions are the frames mixed less the
+device's delay. When nothing has played for half a second the device is
+dropped and the thread sleeps until a stream starts.
+
+With mono_right the mix goes to the right channel as (L+R)/2, the left
+silent: the FunKey's speaker is the right channel, and FunKey-OS's
+default device adds both channels into it, which clips a full-scale mix.
+
+libasound is loaded at run time, so nothing of ALSA's is needed to
+build it. Built on Linux (not Android); no input streams.
+---
+ src/emu/drivers/CMakeLists.txt                |   9 +
+ .../drivers/audio/backend/alsa/audio_alsa.h   | 135 ++++++
+ .../src/audio/backend/alsa/audio_alsa.cpp     | 413 ++++++++++++++++++
+ 3 files changed, 557 insertions(+)
+ create mode 100644 src/emu/drivers/include/drivers/audio/backend/alsa/audio_alsa.h
+ create mode 100644 src/emu/drivers/src/audio/backend/alsa/audio_alsa.cpp
+
+diff --git a/src/emu/drivers/CMakeLists.txt b/src/emu/drivers/CMakeLists.txt
+index f790837bc..c30664a32 100644
+--- a/src/emu/drivers/CMakeLists.txt
++++ b/src/emu/drivers/CMakeLists.txt
+@@ -333,6 +333,15 @@ elseif (NOT EKA2L1_IOS AND NOT EKA2L1_FUNKEY)
+     target_link_libraries(drivers PRIVATE SDL2)
+ endif()
+ 
++# An ALSA driver that mixes the streams itself, for devices that play one stream at a time (the FunKey S).
++# libasound is loaded at run time.
++if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
++    target_sources(drivers PRIVATE
++        include/drivers/audio/backend/alsa/audio_alsa.h
++        src/audio/backend/alsa/audio_alsa.cpp)
++    target_link_libraries(drivers PRIVATE ${CMAKE_DL_LIBS})
++endif()
++
+ target_include_directories(drivers PUBLIC include ${MINIBAE_PUBLIC_INCLUDE_DIRS} ${TSF_INCLUDE})
+ 
+ if (BUILD_WITH_VULKAN)
+diff --git a/src/emu/drivers/include/drivers/audio/backend/alsa/audio_alsa.h b/src/emu/drivers/include/drivers/audio/backend/alsa/audio_alsa.h
+new file mode 100644
+index 000000000..c042707dd
+--- /dev/null
++++ b/src/emu/drivers/include/drivers/audio/backend/alsa/audio_alsa.h
+@@ -0,0 +1,135 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <drivers/audio/audio.h>
++#include <drivers/audio/stream.h>
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace eka2l1::drivers {
++    struct alsa_audio_driver;
++
++    /**
++     * An output stream of the ALSA driver: its samples are pulled from the callback on the driver's mixer thread,
++     * resampled to the device's rate and mixed with the other streams.
++     */
++    struct alsa_audio_output_stream : public audio_output_stream {
++        friend struct alsa_audio_driver;
++
++    private:
++        alsa_audio_driver *alsa_;
++        data_callback callback_;
++
++        std::atomic<bool> playing_;
++        std::atomic<bool> pausing_;
++        std::atomic<std::uint64_t> position_;
++        std::atomic<float> volume_;
++
++        // The mixer thread's, under the driver's lock.
++        std::vector<std::int16_t> input_;
++        std::size_t input_frames_;
++        double read_pos_;
++        double mixed_input_;
++        bool ended_;
++
++        void reset_input();
++
++    public:
++        explicit alsa_audio_output_stream(alsa_audio_driver *driver, const std::uint32_t sample_rate, const std::uint8_t channels,
++            data_callback callback);
++        ~alsa_audio_output_stream() override;
++
++        bool start() override;
++        bool stop() override;
++        void pause() override;
++
++        bool is_playing() override;
++        bool is_pausing() override;
++
++        bool set_volume(const float volume) override;
++        float get_volume() const override;
++
++        bool current_frame_position(std::uint64_t *pos) override;
++    };
++
++    /**
++     * An audio driver for Linux devices whose ALSA device plays one stream at a time (no dmix), such as the FunKey S:
++     * one PCM opened on the device, a mixer thread pulling every stream, resampling it (linear) to the device's rate
++     * and mixing it, then writing the mix. libasound is loaded at run time, so a build needs nothing of ALSA's.
++     *
++     * With mono_right, the mix goes to the right channel only, as (L+R)/2, the left one silent: the FunKey's speaker
++     * is on the right channel, and FunKey-OS's default device adds both channels into it, which would clip.
++     */
++    struct alsa_audio_driver : public audio_driver {
++        friend struct alsa_audio_output_stream;
++
++    private:
++        struct library;
++
++        std::unique_ptr<library> lib_;
++        void *pcm_;
++        std::string device_;
++        std::uint32_t rate_;
++        bool mono_right_;
++
++        std::recursive_mutex lock_;
++        std::condition_variable_any wake_;
++        std::vector<alsa_audio_output_stream *> streams_;
++        std::thread thread_;
++        std::atomic<bool> quit_;
++
++        void loop();
++        bool any_playing();
++        void attach(alsa_audio_output_stream *stream);
++        void detach(alsa_audio_output_stream *stream);
++        void mix_stream(alsa_audio_output_stream *stream, std::int32_t *mix, const std::size_t frames, const std::int32_t master_gain);
++
++    public:
++        explicit alsa_audio_driver(const std::uint32_t initial_master_volume, const player_type preferred_midi_backend,
++            const std::string &device, const bool mono_right);
++        ~alsa_audio_driver() override;
++
++        /**
++         * True when libasound was found and the device opened.
++         */
++        bool is_open() const {
++            return pcm_ != nullptr;
++        }
++
++        std::unique_ptr<audio_output_stream> new_output_stream(const std::uint32_t sample_rate,
++            const std::uint8_t channels, data_callback callback) override;
++
++        std::unique_ptr<audio_input_stream> new_input_stream(const std::uint32_t sample_rate,
++            const std::uint8_t channels, data_callback callback) override;
++
++        std::uint32_t native_sample_rate() override {
++            return rate_;
++        }
++    };
++}
+diff --git a/src/emu/drivers/src/audio/backend/alsa/audio_alsa.cpp b/src/emu/drivers/src/audio/backend/alsa/audio_alsa.cpp
+new file mode 100644
+index 000000000..4f73ca38d
+--- /dev/null
++++ b/src/emu/drivers/src/audio/backend/alsa/audio_alsa.cpp
+@@ -0,0 +1,413 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <drivers/audio/backend/alsa/audio_alsa.h>
++
++#include <common/log.h>
++#include <common/thread.h>
++
++#include <algorithm>
++#include <cstring>
++
++#include <dlfcn.h>
++#include <unistd.h>
++
++namespace eka2l1::drivers {
++    // libasound's entry points, loaded at run time. The few constants used are ALSA's ABI (alsa/pcm.h):
++    // SND_PCM_STREAM_PLAYBACK 0, SND_PCM_FORMAT_S16_LE 2, SND_PCM_ACCESS_RW_INTERLEAVED 3.
++    struct alsa_audio_driver::library {
++        void *handle = nullptr;
++        int (*open)(void **pcm, const char *name, int stream, int mode) = nullptr;
++        int (*set_params)(void *pcm, int format, int access, unsigned int channels, unsigned int rate, int soft_resample,
++            unsigned int latency) = nullptr;
++        long (*writei)(void *pcm, const void *buffer, unsigned long frames) = nullptr;
++        int (*recover)(void *pcm, int err, int silent) = nullptr;
++        int (*prepare)(void *pcm) = nullptr;
++        int (*drop)(void *pcm) = nullptr;
++        int (*delay)(void *pcm, long *frames) = nullptr;
++        int (*close)(void *pcm) = nullptr;
++        const char *(*strerror)(int err) = nullptr;
++
++        bool load() {
++            handle = dlopen("libasound.so.2", RTLD_NOW | RTLD_LOCAL);
++            if (!handle) {
++                return false;
++            }
++
++            open = reinterpret_cast<decltype(open)>(dlsym(handle, "snd_pcm_open"));
++            set_params = reinterpret_cast<decltype(set_params)>(dlsym(handle, "snd_pcm_set_params"));
++            writei = reinterpret_cast<decltype(writei)>(dlsym(handle, "snd_pcm_writei"));
++            recover = reinterpret_cast<decltype(recover)>(dlsym(handle, "snd_pcm_recover"));
++            prepare = reinterpret_cast<decltype(prepare)>(dlsym(handle, "snd_pcm_prepare"));
++            drop = reinterpret_cast<decltype(drop)>(dlsym(handle, "snd_pcm_drop"));
++            delay = reinterpret_cast<decltype(delay)>(dlsym(handle, "snd_pcm_delay"));
++            close = reinterpret_cast<decltype(close)>(dlsym(handle, "snd_pcm_close"));
++            strerror = reinterpret_cast<decltype(strerror)>(dlsym(handle, "snd_strerror"));
++
++            return open && set_params && writei && recover && prepare && drop && delay && close && strerror;
++        }
++
++        ~library() {
++            if (handle) {
++                dlclose(handle);
++            }
++        }
++    };
++
++    // Output frames mixed and written at a time: about 12 ms at 44.1 kHz.
++    static constexpr std::size_t ALSA_MIX_PERIOD_FRAMES = 512;
++    // The device's buffer: enough to ride out the emulation taking the one core for a while.
++    static constexpr unsigned int ALSA_LATENCY_US = 80000;
++    // Silence written after the last stream stopped, before the device is left to sleep.
++    static constexpr std::size_t ALSA_IDLE_FRAMES = 22050;
++
++    // Stream ----------------------------------------------------------------------------------------------------------
++
++    alsa_audio_output_stream::alsa_audio_output_stream(alsa_audio_driver *driver, const std::uint32_t sample_rate,
++        const std::uint8_t channels, data_callback callback)
++        : audio_output_stream(driver, sample_rate, channels)
++        , alsa_(driver)
++        , callback_(std::move(callback))
++        , playing_(false)
++        , pausing_(false)
++        , position_(0)
++        , volume_(1.0f)
++        , input_frames_(0)
++        , read_pos_(0.0)
++        , mixed_input_(0.0)
++        , ended_(false) {
++        alsa_->attach(this);
++    }
++
++    alsa_audio_output_stream::~alsa_audio_output_stream() {
++        alsa_->detach(this);
++    }
++
++    void alsa_audio_output_stream::reset_input() {
++        input_frames_ = 0;
++        read_pos_ = 0.0;
++        mixed_input_ = 0.0;
++        ended_ = false;
++        position_ = 0;
++    }
++
++    bool alsa_audio_output_stream::start() {
++        if (pausing_) {
++            pausing_ = false;
++            return true;
++        }
++
++        {
++            const std::lock_guard<std::recursive_mutex> guard(alsa_->lock_);
++            if (!playing_) {
++                reset_input();
++                playing_ = true;
++            }
++        }
++
++        alsa_->wake_.notify_all();
++        return true;
++    }
++
++    bool alsa_audio_output_stream::stop() {
++        // Under the driver's lock: once it is taken, the mixer is not inside this stream's callback, and won't call
++        // it again.
++        const std::lock_guard<std::recursive_mutex> guard(alsa_->lock_);
++        playing_ = false;
++        pausing_ = false;
++        return true;
++    }
++
++    void alsa_audio_output_stream::pause() {
++        pausing_ = true;
++    }
++
++    bool alsa_audio_output_stream::is_playing() {
++        return playing_;
++    }
++
++    bool alsa_audio_output_stream::is_pausing() {
++        return pausing_;
++    }
++
++    bool alsa_audio_output_stream::set_volume(const float volume) {
++        volume_ = std::clamp(volume, 0.0f, 1.0f);
++        return true;
++    }
++
++    float alsa_audio_output_stream::get_volume() const {
++        return volume_;
++    }
++
++    bool alsa_audio_output_stream::current_frame_position(std::uint64_t *pos) {
++        *pos = position_;
++        return true;
++    }
++
++    // Driver ----------------------------------------------------------------------------------------------------------
++
++    alsa_audio_driver::alsa_audio_driver(const std::uint32_t initial_master_volume, const player_type preferred_midi_backend,
++        const std::string &device, const bool mono_right)
++        : audio_driver(initial_master_volume, preferred_midi_backend)
++        , lib_(std::make_unique<library>())
++        , pcm_(nullptr)
++        , device_(device.empty() ? "default" : device)
++        , rate_(44100)
++        , mono_right_(mono_right)
++        , quit_(false) {
++        if (!lib_->load()) {
++            LOG_ERROR(DRIVER_AUD, "ALSA audio driver: libasound.so.2 could not be loaded");
++            return;
++        }
++
++        int err = lib_->open(&pcm_, device_.c_str(), 0, 0);
++        if (err < 0) {
++            LOG_ERROR(DRIVER_AUD, "ALSA audio driver: cannot open {}: {}", device_, lib_->strerror(err));
++            pcm_ = nullptr;
++            return;
++        }
++
++        err = lib_->set_params(pcm_, 2, 3, 2, rate_, 1, ALSA_LATENCY_US);
++        if (err < 0) {
++            LOG_ERROR(DRIVER_AUD, "ALSA audio driver: {} refuses 16-bit stereo at {} Hz: {}", device_, rate_, lib_->strerror(err));
++            lib_->close(pcm_);
++            pcm_ = nullptr;
++            return;
++        }
++
++        LOG_INFO(DRIVER_AUD, "ALSA audio driver on {}: {} Hz stereo, {} ms buffer, streams mixed here{}", device_, rate_,
++            ALSA_LATENCY_US / 1000, mono_right_ ? ", (L+R)/2 to the right channel" : "");
++
++        thread_ = std::thread([this]() { loop(); });
++    }
++
++    alsa_audio_driver::~alsa_audio_driver() {
++        quit_ = true;
++        wake_.notify_all();
++
++        if (thread_.joinable()) {
++            thread_.join();
++        }
++
++        if (pcm_) {
++            lib_->drop(pcm_);
++            lib_->close(pcm_);
++            pcm_ = nullptr;
++        }
++    }
++
++    std::unique_ptr<audio_output_stream> alsa_audio_driver::new_output_stream(const std::uint32_t sample_rate,
++        const std::uint8_t channels, data_callback callback) {
++        if (!pcm_ || (sample_rate == 0) || (channels == 0) || (channels > 2)) {
++            return nullptr;
++        }
++
++        return std::make_unique<alsa_audio_output_stream>(this, sample_rate, channels, std::move(callback));
++    }
++
++    std::unique_ptr<audio_input_stream> alsa_audio_driver::new_input_stream(const std::uint32_t sample_rate,
++        const std::uint8_t channels, data_callback callback) {
++        return nullptr;
++    }
++
++    void alsa_audio_driver::attach(alsa_audio_output_stream *stream) {
++        const std::lock_guard<std::recursive_mutex> guard(lock_);
++        streams_.push_back(stream);
++    }
++
++    void alsa_audio_driver::detach(alsa_audio_output_stream *stream) {
++        const std::lock_guard<std::recursive_mutex> guard(lock_);
++        streams_.erase(std::remove(streams_.begin(), streams_.end(), stream), streams_.end());
++    }
++
++    bool alsa_audio_driver::any_playing() {
++        for (const auto *stream : streams_) {
++            if (stream->playing_ && !stream->pausing_) {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    void alsa_audio_driver::mix_stream(alsa_audio_output_stream *s, std::int32_t *mix, const std::size_t frames,
++        const std::int32_t master_gain) {
++        const std::size_t channels = s->channels;
++        const double step = static_cast<double>(s->sample_rate) / static_cast<double>(rate_);
++        const std::int32_t gain = static_cast<std::int32_t>(s->volume_.load() * static_cast<float>(master_gain));
++
++        for (std::size_t i = 0; i < frames; i++) {
++            const std::size_t k = static_cast<std::size_t>(s->read_pos_);
++
++            // The frame at the read position and the one after it, for the interpolation.
++            while (!s->ended_ && (s->input_frames_ < k + 2)) {
++                const std::size_t want = std::max<std::size_t>(256, static_cast<std::size_t>((frames - i) * step) + 2);
++                if (s->input_.size() < (s->input_frames_ + want) * channels) {
++                    s->input_.resize((s->input_frames_ + want) * channels);
++                }
++
++                std::size_t got = s->callback_(s->input_.data() + s->input_frames_ * channels, want);
++                got = std::min(got, want);
++                s->input_frames_ += got;
++
++                if (got < want) {
++                    // A short callback ends the stream once what it gave has played.
++                    s->ended_ = true;
++                }
++            }
++
++            if (k >= s->input_frames_) {
++                break;
++            }
++
++            const std::size_t k1 = std::min(k + 1, s->input_frames_ - 1);
++            const std::int32_t frac = static_cast<std::int32_t>((s->read_pos_ - static_cast<double>(k)) * 256.0);
++
++            const std::int32_t l0 = s->input_[k * channels];
++            const std::int32_t l1 = s->input_[k1 * channels];
++            const std::int32_t r0 = (channels > 1) ? s->input_[k * channels + 1] : l0;
++            const std::int32_t r1 = (channels > 1) ? s->input_[k1 * channels + 1] : l1;
++
++            const std::int32_t l = l0 + (((l1 - l0) * frac) >> 8);
++            const std::int32_t r = r0 + (((r1 - r0) * frac) >> 8);
++
++            mix[i * 2] += (l * gain) >> 8;
++            mix[i * 2 + 1] += (r * gain) >> 8;
++
++            s->read_pos_ += step;
++            s->mixed_input_ += step;
++        }
++
++        // Drop what was read.
++        const std::size_t consumed = std::min(static_cast<std::size_t>(s->read_pos_), s->input_frames_);
++        if (consumed > 0) {
++            std::memmove(s->input_.data(), s->input_.data() + consumed * channels, (s->input_frames_ - consumed) * channels * sizeof(std::int16_t));
++            s->input_frames_ -= consumed;
++            s->read_pos_ -= static_cast<double>(consumed);
++        }
++    }
++
++    void alsa_audio_driver::loop() {
++        common::set_thread_name("ALSA mixer");
++        common::set_thread_priority(common::thread_priority_high);
++
++        std::vector<std::int32_t> mix(ALSA_MIX_PERIOD_FRAMES * 2);
++        std::vector<std::int16_t> out(ALSA_MIX_PERIOD_FRAMES * 2);
++        std::size_t idle_frames = 0;
++        bool device_running = true;
++
++        while (!quit_) {
++            {
++                std::unique_lock<std::recursive_mutex> guard(lock_);
++
++                if (!any_playing() && (idle_frames >= ALSA_IDLE_FRAMES)) {
++                    // Nothing to play for a while: the device sleeps until a stream starts.
++                    if (device_running) {
++                        lib_->drop(pcm_);
++                        device_running = false;
++                    }
++
++                    wake_.wait(guard, [this]() { return quit_ || any_playing(); });
++                    if (quit_) {
++                        break;
++                    }
++                }
++
++                if (!device_running) {
++                    lib_->prepare(pcm_);
++                    device_running = true;
++                }
++
++                std::fill(mix.begin(), mix.end(), 0);
++                const std::int32_t master_gain = static_cast<std::int32_t>(master_volume() * 256 / 100);
++                bool active = false;
++
++                if (!suspending()) {
++                    for (std::size_t i = 0; i < streams_.size(); i++) {
++                        alsa_audio_output_stream *stream = streams_[i];
++                        if (!stream->playing_ || stream->pausing_) {
++                            continue;
++                        }
++
++                        active = true;
++                        mix_stream(stream, mix.data(), ALSA_MIX_PERIOD_FRAMES, master_gain);
++
++                        if (stream->ended_ && (static_cast<std::size_t>(stream->read_pos_) >= stream->input_frames_)) {
++                            // Everything the stream gave has been mixed: it is over. The callback may stop or delete
++                            // other streams; the list is looked at again from where it stood.
++                            stream->playing_ = false;
++                            if (stream->drained_callback_) {
++                                stream->drained_callback_();
++                            }
++                        }
++                    }
++                }
++
++                idle_frames = active ? 0 : (idle_frames + ALSA_MIX_PERIOD_FRAMES);
++            }
++
++            for (std::size_t i = 0; i < ALSA_MIX_PERIOD_FRAMES; i++) {
++                const std::int32_t l = mix[i * 2];
++                const std::int32_t r = mix[i * 2 + 1];
++
++                if (mono_right_) {
++                    out[i * 2] = 0;
++                    out[i * 2 + 1] = static_cast<std::int16_t>(std::clamp((l + r) / 2, -32768, 32767));
++                } else {
++                    out[i * 2] = static_cast<std::int16_t>(std::clamp(l, -32768, 32767));
++                    out[i * 2 + 1] = static_cast<std::int16_t>(std::clamp(r, -32768, 32767));
++                }
++            }
++
++            // The blocking write paces the thread.
++            const std::int16_t *data = out.data();
++            std::size_t left = ALSA_MIX_PERIOD_FRAMES;
++            while ((left > 0) && !quit_) {
++                long written = lib_->writei(pcm_, data, left);
++                if (written < 0) {
++                    const int err = lib_->recover(pcm_, static_cast<int>(written), 1);
++                    if (err < 0) {
++                        LOG_ERROR(DRIVER_AUD, "ALSA audio driver: writing to {}: {}", device_, lib_->strerror(err));
++                        usleep(20000);
++                        break;
++                    }
++
++                    continue;
++                }
++
++                data += written * 2;
++                left -= static_cast<std::size_t>(written);
++            }
++
++            // What the device has played: what was mixed, less what is still in its buffer.
++            long delay = 0;
++            if (lib_->delay(pcm_, &delay) < 0) {
++                delay = 0;
++            }
++
++            const std::lock_guard<std::recursive_mutex> guard(lock_);
++            for (auto *stream : streams_) {
++                const double step = static_cast<double>(stream->sample_rate) / static_cast<double>(rate_);
++                const double played = stream->mixed_input_ - static_cast<double>(delay) * step;
++                stream->position_ = (played > 0.0) ? static_cast<std::uint64_t>(played) : 0;
++            }
++        }
++    }
++}

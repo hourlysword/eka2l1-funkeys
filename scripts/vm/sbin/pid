@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Stand-in for FunKey-OS's pid: the PID that a power-off signals (SIGUSR1).
+up() { cut -d' ' -f1 /proc/uptime; }
+case "$1" in
+	record)
+		echo "$2" > /var/run/funkey.pid
+		echo "$(up) pid record $2: $(tr '\0' ' ' < "/proc/$2/cmdline")" >> /tmp/funkey-os.log ;;
+	erase)
+		rm -f /var/run/funkey.pid
+		echo "$(up) pid erase" >> /tmp/funkey-os.log ;;
+	print)
+		cat /var/run/funkey.pid ;;
+esac

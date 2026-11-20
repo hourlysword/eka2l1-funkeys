@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Stand-in for FunKey-OS's notif, which shows text on the screen's overlay
+# ("set <seconds> <text>", "clear"): logged, and written to the file that
+# stands in for the overlay (the VM's init logs what it shows).
+echo "$(cut -d' ' -f1 /proc/uptime) notif $*" >> /tmp/funkey-os.log
+case "$1" in
+	set) printf '%s' "$3" > /tmp/notification ;;
+	clear) : > /tmp/notification ;;
+esac

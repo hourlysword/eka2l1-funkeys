@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Mon, 9 Nov 2026 17:54:44 -0500
+Subject: [PATCH] 12L1R: the dispatcher's counts
+
+EKA2L1_12L1R_TLB_STATS=1 logs, beside the TLB's counts, the dispatcher's
+entries a second (returns, jumps and calls through registers), those its fast
+table missed, and the blocks it looked up in the block map. The counting code
+is emitted only with the switch on. In the main menu under QEMU: about
+400,000 dispatches a second, 18,800 a frame, 5.7% of them missing the fast
+table.
+---
+ src/emu/cpu/include/cpu/12l1r/block_gen.h  |  3 +++
+ src/emu/cpu/include/cpu/12l1r/core_state.h |  4 ++++
+ src/emu/cpu/src/12l1r/arm_12l1r.cpp        | 13 +++++++++++++
+ src/emu/cpu/src/12l1r/block_gen.cpp        | 15 +++++++++++++++
+ src/emu/cpu/src/12l1r/core_state.cpp       |  2 ++
+ 5 files changed, 37 insertions(+)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/block_gen.h b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+index df7d42168..2c129f7f9 100644
+--- a/src/emu/cpu/include/cpu/12l1r/block_gen.h
++++ b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+@@ -156,6 +156,9 @@ namespace eka2l1::arm::r12l1 {
+             return current_fpscr_;
+         }
+ 
++        // For EKA2L1_12L1R_TLB_STATS: the blocks looked up in the block map by the dispatcher
++        std::uint64_t dispatch_lookups = 0;
++
+         // Whether the TLB's pages not held fault (the core's choice, for its life): single accesses compare nothing,
+         // and register their slow paths
+         bool fault_tlb() const;
+diff --git a/src/emu/cpu/include/cpu/12l1r/core_state.h b/src/emu/cpu/include/cpu/12l1r/core_state.h
+index 57c5be857..16c0c3afd 100644
+--- a/src/emu/cpu/include/cpu/12l1r/core_state.h
++++ b/src/emu/cpu/include/cpu/12l1r/core_state.h
+@@ -40,6 +40,10 @@ namespace eka2l1::arm::r12l1 {
+         // The host flags while a single access's slow path runs, with the fault TLB (the access compared nothing, so
+         // the host flags may hold the guest's)
+         std::uint32_t host_flags_;
++
++        // For EKA2L1_12L1R_TLB_STATS: the dispatcher's entries, and those its fast table missed
++        std::uint32_t dispatch_fast_;
++        std::uint32_t dispatch_miss_;
+         std::uint32_t padding_;
+ 
+         explicit core_state();
+diff --git a/src/emu/cpu/src/12l1r/arm_12l1r.cpp b/src/emu/cpu/src/12l1r/arm_12l1r.cpp
+index 55df36352..0f303318f 100644
+--- a/src/emu/cpu/src/12l1r/arm_12l1r.cpp
++++ b/src/emu/cpu/src/12l1r/arm_12l1r.cpp
+@@ -403,6 +403,9 @@ namespace eka2l1::arm {
+         if (tlb_stats_since_us_ == 0) {
+             tlb_stats_since_us_ = now;
+             tlb_stats_faults_ = faults;
++            jit_state_.dispatch_fast_ = 0;
++            jit_state_.dispatch_miss_ = 0;
++            big_block_->dispatch_lookups = 0;
+             mem_cache_.fill_count = 0;
+             mem_cache_.flush_count = 0;
+             mem_cache_.cleared_count = 0;
+@@ -422,6 +425,16 @@ namespace eka2l1::arm {
+             static_cast<double>(mem_cache_.flush_count) / secs, per_flush, mem_cache_.filled.size(),
+             static_cast<double>(faults - tlb_stats_faults_) / secs);
+ 
++        // The dispatcher: its entries (returns, jumps through registers), those its fast table missed, and the blocks
++        // it looked up in the block map (those misses and the way from unlinked exits)
++        LOG_INFO(CPU_12L1R, "Dispatches: {:.0f}/s, {:.0f}/s missing the fast table, {:.0f}/s looked up in the block map",
++            static_cast<double>(jit_state_.dispatch_fast_) / secs, static_cast<double>(jit_state_.dispatch_miss_) / secs,
++            static_cast<double>(big_block_->dispatch_lookups) / secs);
++
++        jit_state_.dispatch_fast_ = 0;
++        jit_state_.dispatch_miss_ = 0;
++        big_block_->dispatch_lookups = 0;
++
+         tlb_stats_since_us_ = now;
+         tlb_stats_faults_ = faults;
+         mem_cache_.fill_count = 0;
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index c428f4c12..d86c51927 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -43,6 +43,7 @@ namespace eka2l1::arm::r12l1 {
+     static constexpr std::size_t MAX_CODE_SPACE_BYTES = common::MB(32);
+ 
+     static translated_block *dashixiong_get_block_proxy(dashixiong_block *self, const vaddress addr) {
++        self->dispatch_lookups++;
+         return self->get_block(addr);
+     }
+ 
+@@ -205,6 +206,13 @@ namespace eka2l1::arm::r12l1 {
+         begin_write();
+         fast_dispatch_ent_ = get_code_ptr();
+ 
++        // EKA2L1_12L1R_TLB_STATS: the entries counted (R1 is free here)
++        if (parent_->tlb_stats_) {
++            LDR(common::armgen::R1, CORE_STATE_REG, offsetof(core_state, dispatch_fast_));
++            ADD(common::armgen::R1, common::armgen::R1, 1);
++            STR(common::armgen::R1, CORE_STATE_REG, offsetof(core_state, dispatch_fast_));
++        }
++
+         // Check if we should break
+         LDR(common::armgen::R1, CORE_STATE_REG, offsetof(core_state, should_break_));
+         CMPI2R(common::armgen::R1, 0, common::armgen::R12);
+@@ -235,6 +243,13 @@ namespace eka2l1::arm::r12l1 {
+ 
+         set_jump_target(fast_dispatch_miss);
+ 
++        // And the fast table's misses (R1, the entry's address compared, is free again)
++        if (parent_->tlb_stats_) {
++            LDR(common::armgen::R1, CORE_STATE_REG, offsetof(core_state, dispatch_miss_));
++            ADD(common::armgen::R1, common::armgen::R1, 1);
++            STR(common::armgen::R1, CORE_STATE_REG, offsetof(core_state, dispatch_miss_));
++        }
++
+         MOV(common::armgen::R4, common::armgen::R0);
+         MOV(common::armgen::R6, ALWAYS_SCRATCH2); // Store base of entry.
+ 
+diff --git a/src/emu/cpu/src/12l1r/core_state.cpp b/src/emu/cpu/src/12l1r/core_state.cpp
+index acabfdf93..fe47384e4 100644
+--- a/src/emu/cpu/src/12l1r/core_state.cpp
++++ b/src/emu/cpu/src/12l1r/core_state.cpp
+@@ -30,6 +30,8 @@ namespace eka2l1::arm::r12l1 {
+         , current_aid_(0)
+         , exclusive_state_(0)
+         , host_flags_(0)
++        , dispatch_fast_(0)
++        , dispatch_miss_(0)
+         , padding_(0) {
+         std::fill(gprs_, gprs_ + sizeof(gprs_) / sizeof(std::uint32_t), 0);
+         std::fill(fprs_, fprs_ + sizeof(fprs_) / sizeof(std::uint32_t), 0);

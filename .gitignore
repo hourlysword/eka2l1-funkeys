@@ -1,0 +1,26 @@
+# Nothing of the upstream checkout or the builds lives here: they are in $EFK_WORK (scripts/env.sh), on a Linux
+# filesystem. What a build leaves next to the repository:
+/out/
+*.opk
+
+# Editor and OS leftovers (and Python's, from the scripts that import fkreport.py)
+__pycache__/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# EKA2L1 writes its log next to the working directory it starts in
+EKA2L1*.log
+
+# Your own ROM dumps and game cards: never committed (rom/ is where the scripts look for them)
+/rom/
+
+# Which game and firmware the docs' labels stand for: local only
+/game-labels.md
+
+# Internal notes for testers and test results: kept on this computer, never committed
+/docs-private/
+
+# Settings of this computer's for the scripts (paths, the console's key): scripts/device/run.sh reads it
+/scripts/local.env

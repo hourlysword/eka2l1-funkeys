@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Stand-in for FunKey-OS's keymap, which loads key mappings into the button
+# daemon: logged only.
+echo "$(cut -d' ' -f1 /proc/uptime) keymap $*" >> /tmp/funkey-os.log

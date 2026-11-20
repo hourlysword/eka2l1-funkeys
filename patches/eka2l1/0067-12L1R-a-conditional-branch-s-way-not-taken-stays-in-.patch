@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Sun, 15 Nov 2026 23:49:00 -0500
+Subject: [PATCH] 12L1R: a conditional branch's way not taken stays in the
+ block
+
+A conditional branch ended its block: before it, every guest register the
+cache held was stored, and the way not taken went on in another block, which
+loaded them again. In the menus a block was a few instructions long (the
+game's pixel loop four blocks a pixel).
+
+A conditional B to code further on (ARM and Thumb) now goes on in the block.
+Its way taken leaves out of line: a branch on the condition to code after the
+block, which stores the registers the cache holds dirty at the branch, saves
+the flags if the target reads them first, counts the cycles and goes on to the
+target's link. The way not taken goes on with the cache as it was. A branch
+back (a loop's) ends the block as before. The register cache's look ahead goes
+on past such branches too, and finalize puts the link on to the next
+instruction first whenever the block's end is reached (a side exit to that
+instruction may have made it already).
+
+EKA2L1_12L1R_SIDE_EXITS=0: a conditional branch ends the block, as before.
+---
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |  5 ++
+ src/emu/cpu/src/12l1r/translate/branch.cpp    | 28 +++++-
+ src/emu/cpu/src/12l1r/visit_session.cpp       | 90 ++++++++++++++++++-
+ 3 files changed, 115 insertions(+), 8 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index 5a4604ee6..d158d3230 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -197,6 +197,11 @@ namespace eka2l1::arm::r12l1 {
+         void emit_fpscr_save();
+ 
+         void emit_direct_link(const vaddress addr, const bool save_cpsr = false);
++
++        // A conditional branch to code further on: its way taken leaves the block out of line (emit_side_exit), its
++        // way not taken goes on in the block (EKA2L1_12L1R_SIDE_EXITS=0: the block ends at the branch, as before)
++        bool side_exit_allowed(const vaddress target) const;
++        void emit_side_exit(common::cc_flags cc, const vaddress target);
+         void emit_return_to_dispatch(const bool fast_hint = false, const bool save_cpsr = true);
+         void emit_pc_write_exchange(common::armgen::arm_reg reg);
+         void emit_pc_write(common::armgen::arm_reg reg);
+diff --git a/src/emu/cpu/src/12l1r/translate/branch.cpp b/src/emu/cpu/src/12l1r/translate/branch.cpp
+index a9e5d5bd9..54d235c7b 100644
+--- a/src/emu/cpu/src/12l1r/translate/branch.cpp
++++ b/src/emu/cpu/src/12l1r/translate/branch.cpp
+@@ -31,6 +31,16 @@ namespace eka2l1::arm::r12l1 {
+         const std::int32_t move_amount = static_cast<std::int32_t>(common::sign_extended<26, std::uint32_t>(imm24 << 2));
+         const vaddress addr_to_jump = crr_block_->current_address() + move_amount + 8;
+ 
++        // Under a condition, to code further on: the way taken leaves out of line, the block goes on past it
++        if ((cond != common::CC_AL) && side_exit_allowed(addr_to_jump)) {
++            if (!condition_passed(common::CC_AL)) {
++                return false;
++            }
++
++            emit_side_exit(cond, addr_to_jump);
++            return true;
++        }
++
+         // The flags are saved by each way out for its own target (emit_direct_link; the next instruction's in finalize)
+         defer_exit_flags_ = true;
+ 
+@@ -194,14 +204,24 @@ namespace eka2l1::arm::r12l1 {
+     }
+ 
+     bool thumb_translate_visitor::thumb16_B_t1(common::cc_flags cond, std::uint8_t imm8) {
+-        if (!condition_passed(cond, true)) {
+-            return false;
+-        }
+-
+         // Amount of move is in word unit, so shift two to left.
+         const std::int32_t move_amount = static_cast<std::int32_t>(common::sign_extended<9, std::uint32_t>(imm8 << 1));
+         const vaddress addr_to_jump = crr_block_->current_address() + move_amount + 4;
+ 
++        // To code further on: the way taken leaves out of line, the block goes on past it
++        if (side_exit_allowed(addr_to_jump)) {
++            if (!condition_passed(common::CC_AL)) {
++                return false;
++            }
++
++            emit_side_exit(cond, addr_to_jump);
++            return true;
++        }
++
++        if (!condition_passed(cond, true)) {
++            return false;
++        }
++
+         emit_direct_link(addr_to_jump);
+ 
+         return false;
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index 9a06e89ac..1925fba5e 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -143,6 +143,16 @@ namespace eka2l1::arm::r12l1 {
+         return one;
+     }
+ 
++    // EKA2L1_12L1R_SIDE_EXITS=0: a conditional branch ends the block, as before blocks went on past them
++    // (measurements)
++    static bool side_exits_enabled() {
++        static const bool enabled = []() {
++            const char *value = std::getenv("EKA2L1_12L1R_SIDE_EXITS");
++            return !value || (value[0] != '0');
++        }();
++        return enabled;
++    }
++
+     // EKA2L1_12L1R_WRITE_ONLY=0: a guest register an instruction writes whole is loaded first all the same, as before
+     // (measurements)
+     static bool write_only_enabled() {
+@@ -585,6 +595,21 @@ namespace eka2l1::arm::r12l1 {
+         std::uint32_t distance = 1;
+         vaddress at = addr + 4;
+ 
++        // A B under a condition to code further on doesn't end the block (side exits): the look goes on past it, along
++        // the way not taken
++        auto goes_on_past = [this](const vaddress branch) {
++            std::uint32_t inst = 0;
++            if (!side_exits_enabled() || !big_block_->read_code_word(branch, inst)) {
++                return false;
++            }
++
++            if ((((inst >> 25) & 0b111) != 0b101) || (inst & (1 << 24)) || ((inst >> 28) >= 0xE)) {
++                return false;
++            }
++
++            return (static_cast<std::int32_t>(inst << 8) >> 6) + 8 > 0;
++        };
++
+         for (; !ended && (distance < REG_LOOKAHEAD); distance++, at += 4) {
+             arm_reg_usage usage;
+             if (!arm_usage_at(at, usage)) {
+@@ -601,7 +626,7 @@ namespace eka2l1::arm::r12l1 {
+             }
+ 
+             settled |= reads;
+-            if (!usage.known || usage.ends_block) {
++            if (!usage.known || (usage.ends_block && !goes_on_past(at))) {
+                 ended = true;
+                 break;
+             }
+@@ -2792,6 +2817,52 @@ namespace eka2l1::arm::r12l1 {
+         region_exited_ = true;
+     }
+ 
++    bool visit_session::side_exit_allowed(const vaddress target) const {
++        // Not with VFP state held: the ways out of a block's middle don't track it
++        return side_exits_enabled() && (target > crr_block_->current_address()) && !float_marker_.in_use()
++            && !fpscr_ever_updated_;
++    }
++
++    // The way a conditional branch takes out of the block's middle: a branch on the condition to code after the
++    // block's end, which stores the guest registers the cache holds dirty at the branch, saves the flags if the target
++    // reads them first, counts the instructions run (the branch too) and goes on to the target's link. The way not
++    // taken goes on in the block, the register cache as it is: nothing stored, nothing loaded again. (The caller has
++    // ended any conditional stretch: the branch tests the guest's flags as they are.)
++    void visit_session::emit_side_exit(common::cc_flags cc, const vaddress target) {
++        if (host_flags_clobbered_) {
++            emit_cpsr_restore_nzcvq();
++        }
++
++        const common::armgen::fixup_branch taken = big_block_->B_CC(cc);
++
++        reg_cache cache = reg_supplier_;
++        const std::uint32_t count = crr_block_->inst_count_ - last_inst_count_ + 1;
++        const bool save_flags = cpsr_ever_updated_ && exit_flags_live(target);
++
++        // The link, made with the block's others (finalize), before this code
++        crr_block_->get_or_add_link(target);
++
++        far_code_.push_back([this, taken, cache, count, save_flags, target]() mutable {
++            big_block_->set_jump_target(taken);
++            cache.flush_all();
++
++            if (save_flags) {
++                const bool updated = cpsr_ever_updated_;
++                emit_cpsr_update_nzcvq();
++                cpsr_ever_updated_ = updated;
++            }
++
++            big_block_->emit_cycles_count_add(count);
++
++            for (const block_link &link : crr_block_->links_) {
++                if (link.to_ == target) {
++                    big_block_->B(reinterpret_cast<const std::uint8_t *>(link.value_));
++                    break;
++                }
++            }
++        });
++    }
++
+     void visit_session::emit_return_to_dispatch(const bool fast_hint, const bool cpsr_save) {
+         // Flush all registers in this
+         reg_supplier_.flush_all();
+@@ -2835,9 +2906,20 @@ namespace eka2l1::arm::r12l1 {
+             big_block_->emit_cycles_count_add(crr_block_->inst_count_ - last_inst_count_);
+         }
+ 
+-        if (hard_req || no_offered_link) {
+-            // Add branching to next block, making it highest priority
+-            crr_block_->get_or_add_link(crr_block_->current_address(), 0);
++        if (reachable || no_offered_link) {
++            // The way on to the next instruction: its link first, so that its stub follows the block's code, which
++            // falls into it (a side exit to the next instruction may have made that link already)
++            const vaddress next = crr_block_->current_address();
++            auto &links = crr_block_->links_;
++            const auto found = std::find_if(links.begin(), links.end(), [next](const block_link &link) {
++                return link.to_ == next;
++            });
++
++            if (found == links.end()) {
++                crr_block_->get_or_add_link(next, 0);
++            } else if (found != links.begin()) {
++                std::rotate(links.begin(), found, found + 1);
++            }
+         }
+ 
+         // Emit links

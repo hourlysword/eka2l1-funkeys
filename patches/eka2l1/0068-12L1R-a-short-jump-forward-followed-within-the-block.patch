@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Sun, 15 Nov 2026 23:49:01 -0500
+Subject: [PATCH] 12L1R: a short jump forward followed within the block
+
+An unconditional B to code at most 256 bytes further on (ARM and Thumb) no
+longer ends the block: the block goes on at the target, its guest range
+covering the bytes jumped over (an invalidation there drops the block).
+
+The ARM flags scan that lets an access leave the host flags unrestored, when
+the guest sets them again before reading them (arm_flags_dead_after), took a B
+for the block's end, where the next block restores them; it follows such a
+jump now, as the block does. The register cache's look ahead follows it too.
+
+EKA2L1_12L1R_FOLLOW_JUMPS=0: the block ends at the jump, as before.
+---
+ src/emu/cpu/include/cpu/12l1r/block_gen.h     |  4 ++
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |  8 +++
+ src/emu/cpu/src/12l1r/block_gen.cpp           |  9 ++-
+ src/emu/cpu/src/12l1r/translate/branch.cpp    | 18 +++++
+ src/emu/cpu/src/12l1r/visit_session.cpp       | 70 ++++++++++++++++---
+ 5 files changed, 95 insertions(+), 14 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/block_gen.h b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+index e6bcfbeb4..2c50248de 100644
+--- a/src/emu/cpu/include/cpu/12l1r/block_gen.h
++++ b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+@@ -41,6 +41,10 @@ namespace eka2l1::arm::r12l1 {
+     class visit_session;
+     class exclusive_monitor;
+ 
++    // How far forward an unconditional branch may go, in bytes, for the block to go on at its target instead of ending
++    // (visit_session::follow_jump). The ARM flags scans follow such jumps as the block does.
++    static constexpr std::int32_t FOLLOW_REACH = 256;
++
+     struct fast_dispatch_entry {
+         std::uint32_t addr_;
+         void *code_;
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index d158d3230..d1fcb0214 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -105,6 +105,9 @@ namespace eka2l1::arm::r12l1 {
+         bool defer_exit_flags_ = false;
+         bool flags_beyond_nzcv_ = false;
+ 
++        // Where the block goes on after the instruction being translated, when not at the next (a jump followed)
++        vaddress jump_to_ = 0;
++
+         bool exit_flags_live(const vaddress target);
+ 
+         // The guest instruction being translated, for the register cache (begin_instruction), and the block's ARM code
+@@ -202,6 +205,11 @@ namespace eka2l1::arm::r12l1 {
+         // way not taken goes on in the block (EKA2L1_12L1R_SIDE_EXITS=0: the block ends at the branch, as before)
+         bool side_exit_allowed(const vaddress target) const;
+         void emit_side_exit(common::cc_flags cc, const vaddress target);
++
++        // An unconditional branch a little way forward: the block goes on at its target (cycle_next moves on to it),
++        // its guest range covering the bytes jumped over. False if the block ends at the branch as before (too far, the
++        // block too big, the target unreadable; EKA2L1_12L1R_FOLLOW_JUMPS=0).
++        bool follow_jump(const vaddress target);
+         void emit_return_to_dispatch(const bool fast_hint = false, const bool save_cpsr = true);
+         void emit_pc_write_exchange(common::armgen::arm_reg reg);
+         void emit_pc_write(common::armgen::arm_reg reg);
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index b2ef0966d..426fa4f22 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -482,13 +482,16 @@ namespace eka2l1::arm::r12l1 {
+ 
+             // B, BL: the block ends, and the next block starts by restoring them from CPSR_REG. BX, BLX alike. For the
+             // strict scan, the flags go on unread to the target of a B or BL (under no condition, as here), where the
+-            // scan goes on; a BX or BLX's is unknown.
++            // scan goes on; a BX or BLX's is unknown. A B a little way forward doesn't end the block (the block goes on
++            // at its target, visit_session::follow_jump): both scans go on there.
+             if (op == 0b101) {
+-                if (!strict) {
++                const std::int32_t offset = static_cast<std::int32_t>(inst << 8) >> 6;
++                const bool followed = !(inst & (1 << 24)) && (offset + 8 > 0) && (offset + 8 <= FOLLOW_REACH);
++
++                if (!strict && !followed) {
+                     return true;
+                 }
+ 
+-                const std::int32_t offset = static_cast<std::int32_t>(inst << 8) >> 6;
+                 at = at + 8 + static_cast<std::uint32_t>(offset) - 4;
+                 continue;
+             }
+diff --git a/src/emu/cpu/src/12l1r/translate/branch.cpp b/src/emu/cpu/src/12l1r/translate/branch.cpp
+index 54d235c7b..95f46a61b 100644
+--- a/src/emu/cpu/src/12l1r/translate/branch.cpp
++++ b/src/emu/cpu/src/12l1r/translate/branch.cpp
+@@ -41,6 +41,15 @@ namespace eka2l1::arm::r12l1 {
+             return true;
+         }
+ 
++        // Under none, a little way forward: the block goes on at the target
++        if ((cond == common::CC_AL) && follow_jump(addr_to_jump)) {
++            return true;
++        }
++
++        if (cond_failed_) {
++            return false;
++        }
++
+         // The flags are saved by each way out for its own target (emit_direct_link; the next instruction's in finalize)
+         defer_exit_flags_ = true;
+ 
+@@ -232,6 +241,15 @@ namespace eka2l1::arm::r12l1 {
+         const std::int32_t move_amount = static_cast<std::int32_t>(common::sign_extended<12, std::uint32_t>(imm11 << 1));
+         const vaddress addr_to_jump = crr_block_->current_address() + move_amount + 4;
+ 
++        // A little way forward: the block goes on at the target
++        if (follow_jump(addr_to_jump)) {
++            return true;
++        }
++
++        if (cond_failed_) {
++            return false;
++        }
++
+         emit_direct_link(addr_to_jump);
+ 
+         return false;
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index 1925fba5e..493904789 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -153,6 +153,16 @@ namespace eka2l1::arm::r12l1 {
+         return enabled;
+     }
+ 
++    // EKA2L1_12L1R_FOLLOW_JUMPS=0: an unconditional branch ends the block, as before blocks went on at the targets of
++    // short ones (measurements)
++    static bool follow_jumps_enabled() {
++        static const bool enabled = []() {
++            const char *value = std::getenv("EKA2L1_12L1R_FOLLOW_JUMPS");
++            return !value || (value[0] != '0');
++        }();
++        return enabled;
++    }
++
+     // EKA2L1_12L1R_WRITE_ONLY=0: a guest register an instruction writes whole is loaded first all the same, as before
+     // (measurements)
+     static bool write_only_enabled() {
+@@ -595,19 +605,26 @@ namespace eka2l1::arm::r12l1 {
+         std::uint32_t distance = 1;
+         vaddress at = addr + 4;
+ 
+-        // A B under a condition to code further on doesn't end the block (side exits): the look goes on past it, along
+-        // the way not taken
+-        auto goes_on_past = [this](const vaddress branch) {
++        // A B under a condition to code further on doesn't end the block (side exits), nor does one under none a little
++        // way forward (jumps followed): the look goes on where the block does, past the first, at the second's target.
++        // 0 where the block ends.
++        auto goes_on_at = [this](const vaddress branch) -> vaddress {
+             std::uint32_t inst = 0;
+-            if (!side_exits_enabled() || !big_block_->read_code_word(branch, inst)) {
+-                return false;
++            if (!big_block_->read_code_word(branch, inst)) {
++                return 0;
+             }
+ 
+-            if ((((inst >> 25) & 0b111) != 0b101) || (inst & (1 << 24)) || ((inst >> 28) >= 0xE)) {
+-                return false;
++            if ((((inst >> 25) & 0b111) != 0b101) || (inst & (1 << 24)) || ((inst >> 28) == 0xF)) {
++                return 0;
++            }
++
++            const std::int32_t offset = (static_cast<std::int32_t>(inst << 8) >> 6) + 8;
++            if ((inst >> 28) != 0xE) {
++                return (side_exits_enabled() && (offset > 0)) ? (branch + 4) : 0;
+             }
+ 
+-            return (static_cast<std::int32_t>(inst << 8) >> 6) + 8 > 0;
++            return (follow_jumps_enabled() && (offset > 0) && (offset <= FOLLOW_REACH))
++                ? (branch + static_cast<std::uint32_t>(offset)) : 0;
+         };
+ 
+         for (; !ended && (distance < REG_LOOKAHEAD); distance++, at += 4) {
+@@ -626,9 +643,15 @@ namespace eka2l1::arm::r12l1 {
+             }
+ 
+             settled |= reads;
+-            if (!usage.known || (usage.ends_block && !goes_on_past(at))) {
+-                ended = true;
+-                break;
++            if (!usage.known || usage.ends_block) {
++                const vaddress next = usage.known ? goes_on_at(at) : 0;
++                if (!next) {
++                    ended = true;
++                    break;
++                }
++
++                at = next - 4;
++                continue;
+             }
+ 
+             if (!usage.conditional) {
+@@ -2759,6 +2782,12 @@ namespace eka2l1::arm::r12l1 {
+             crr_block_->size_ += inst_size;
+             crr_block_->last_inst_size_ = inst_size;
+             crr_block_->inst_count_++;
++
++            // A jump followed: on at its target, the bytes in between covered (an invalidation there drops the block)
++            if (jump_to_) {
++                crr_block_->size_ = jump_to_ - crr_block_->start_address();
++                jump_to_ = 0;
++            }
+         }
+ 
+ #if R12L1_ENABLE_FUZZ
+@@ -2817,6 +2846,25 @@ namespace eka2l1::arm::r12l1 {
+         region_exited_ = true;
+     }
+ 
++    bool visit_session::follow_jump(const vaddress target) {
++        const vaddress from = crr_block_->current_address();
++        std::uint32_t word = 0;
++
++        if (!follow_jumps_enabled() || (target <= from) || (target - from > static_cast<vaddress>(FOLLOW_REACH))
++            || (target - crr_block_->start_address() + 4 > MAX_BLOCK_SIZE)
++            || !big_block_->read_code_word(target & ~3u, word)) {
++            return false;
++        }
++
++        // A conditional stretch before it ends here, both its paths going on
++        if (!condition_passed(common::CC_AL)) {
++            return false;
++        }
++
++        jump_to_ = target;
++        return true;
++    }
++
+     bool visit_session::side_exit_allowed(const vaddress target) const {
+         // Not with VFP state held: the ways out of a block's middle don't track it
+         return side_exits_enabled() && (target > crr_block_->current_address()) && !float_marker_.in_use()

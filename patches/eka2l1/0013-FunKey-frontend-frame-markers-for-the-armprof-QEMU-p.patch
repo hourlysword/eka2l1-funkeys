@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Tue, 27 Oct 2026 08:08:53 -0400
+Subject: [PATCH] FunKey: frontend: frame markers for the armprof QEMU plugin
+
+With EKA2L1_FRAME_MARKS set, a line "OFKMEM step=0 frame=N tag=frame
+label=present ms=T" goes to stdout at every frame presented, T being
+the milliseconds since the emulator started. The armprof plugin (a
+measurement tool from my other projects) records it with the number of guest
+instructions executed so far, which gives instructions per frame
+(armsteps.py, frame-cost.py), and the time lines a stretch of frames up
+with timed screenshots: which scene it belongs to.
+---
+ src/emu/funkey/src/state.cpp | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/src/emu/funkey/src/state.cpp b/src/emu/funkey/src/state.cpp
+index 4e6d8ef55..254780bb9 100755
+--- a/src/emu/funkey/src/state.cpp
++++ b/src/emu/funkey/src/state.cpp
+@@ -35,6 +35,8 @@
+ #include <drivers/audio/backend/alsa/audio_alsa.h>
+ #include <funkey/fkos.h>
+ 
++#include <cstdio>
++#include <chrono>
+ #include <cstdlib>
+ #include <drivers/graphics/backend/soft/graphics_soft.h>
+ #include <drivers/input/common.h>
+@@ -274,12 +276,25 @@ namespace eka2l1::funkey {
+ 
+         // The graphics driver runs its command lists on a thread of its own, the frames going to the display.
+         graphics_driver = std::make_unique<drivers::soft_graphics_driver>();
+-        graphics_driver->set_present_callback([this](const std::uint32_t *rgba, const int width, const int height) {
++        // EKA2L1_FRAME_MARKS: a marker line per frame for the armprof QEMU plugin (instructions per frame).
++        const bool frame_marks = std::getenv("EKA2L1_FRAME_MARKS") != nullptr;
++        const auto marks_start = std::chrono::steady_clock::now();
++        graphics_driver->set_present_callback([this, frame_marks, marks_start](const std::uint32_t *rgba, const int width, const int height) {
+             if (display) {
+                 display->present(rgba, width, height);
+             }
+ 
+-            frames_presented++;
++            const std::uint64_t frame = ++frames_presented;
++            if (frame_marks) {
++                const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                    std::chrono::steady_clock::now() - marks_start).count();
++                char line[128];
++                const int n = std::snprintf(line, sizeof(line), "OFKMEM step=0 frame=%llu tag=frame label=present ms=%lld\n",
++                    static_cast<unsigned long long>(frame), ms);
++                if ((n > 0) && (::write(STDOUT_FILENO, line, static_cast<std::size_t>(n)) < 0)) {
++                    // Only a measurement aid.
++                }
++            }
+         });
+ 
+         symsys->set_graphics_driver(graphics_driver.get());

@@ -1,0 +1,448 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Tue, 27 Oct 2026 21:26:14 -0400
+Subject: [PATCH] Drivers: software blits, fills and readbacks by rows
+
+Game A's frames are three full-screen bitmap draws: its screen
+buffer copied, then blended with RGB times source alpha (the destination
+not read), then the screen drawn onto the swapchain. All three went
+through the per-pixel path: float coordinates, a clamped and swizzled
+fetch, write_pixel's bounds, scissor and region tests, and blend_pixel's
+per-channel switch over the blend factors, hundreds of instructions a
+pixel, about 20 M instructions a frame under qemu-arm.
+
+Without a clip region the unrotated draw now works out the clipped
+rectangle once (viewport, target bounds, scissor: the per-pixel tests),
+the sampled source and mask columns once per draw by the same float
+arithmetic, copies opaque runs of consecutive texels with memmove, and
+blends with integer code for the window server's formulas (premultiply,
+premultiplied over, alpha over) that gives blend_pixel's results; other
+formulas still go through blend_pixel. Fills and scissored clears go by
+rows, and readbacks convert a row at a time. A clip region and rotation
+keep the per-pixel path.
+---
+ .../graphics/backend/soft/graphics_soft.h     |  27 ++
+ .../graphics/backend/soft/objects_soft.h      |   8 +
+ .../graphics/backend/soft/graphics_soft.cpp   | 284 +++++++++++++++++-
+ .../graphics/backend/soft/objects_soft.cpp    |  29 ++
+ 4 files changed, 341 insertions(+), 7 deletions(-)
+
+diff --git a/src/emu/drivers/include/drivers/graphics/backend/soft/graphics_soft.h b/src/emu/drivers/include/drivers/graphics/backend/soft/graphics_soft.h
+index 69df1a68a..54b7b443e 100755
+--- a/src/emu/drivers/include/drivers/graphics/backend/soft/graphics_soft.h
++++ b/src/emu/drivers/include/drivers/graphics/backend/soft/graphics_soft.h
+@@ -123,6 +123,33 @@ namespace eka2l1::drivers {
+         void draw_line_pixels(soft_texture *target, const eka2l1::point &start, const eka2l1::point &end, int &pattern_pos);
+         void fill_rectangle(const eka2l1::rect &rect_in_viewport);
+ 
++        // The blend formulas the window server uses, in integer code that gives blend_pixel's results; the others go
++        // through blend_pixel.
++        enum class blend_kind {
++            none,               ///< blending off
++            premultiply,        ///< RGB by source alpha, alpha kept, destination not read
++            premultiplied_over, ///< source + destination by (1 - source alpha)
++            alpha_over,         ///< source by its alpha + destination by (1 - source alpha), alpha: source + ...
++            alpha_over_squared, ///< the same with the alpha also multiplied by itself
++            general
++        };
++        blend_kind current_blend_kind() const;
++        std::uint32_t blend_as(const blend_kind kind, const std::uint32_t source, const std::uint32_t dest) const;
++
++        // The channels the colour mask lets through, as a pixel mask.
++        std::uint32_t color_write_mask() const;
++
++        // Narrow a target rectangle [x0, x1) x [y0, y1) to the target's bounds and the scissor: what write_pixel lets
++        // through when there is no clip region.
++        void clip_to_target(const soft_texture *target, int &x0, int &y0, int &x1, int &y1) const;
++
++        // An unrotated draw_bitmap without a clip region, row by row.
++        void blit_unrotated(soft_texture *target, const soft_texture *source, const soft_texture *mask, const eka2l1::rect &dest_rect,
++            const eka2l1::rect &source_rect, const float sx_step, const float sy_step, const std::uint32_t modulate, const bool invert_mask,
++            const bool flat_mask, const float mask_scale_x, const float mask_scale_y);
++        std::vector<int> blit_src_cols_;
++        std::vector<int> blit_mask_cols_;
++
+         // Command implementations
+         void clear(command &cmd);
+         void draw_bitmap(command &cmd);
+diff --git a/src/emu/drivers/include/drivers/graphics/backend/soft/objects_soft.h b/src/emu/drivers/include/drivers/graphics/backend/soft/objects_soft.h
+index 5bfe07118..88a645951 100755
+--- a/src/emu/drivers/include/drivers/graphics/backend/soft/objects_soft.h
++++ b/src/emu/drivers/include/drivers/graphics/backend/soft/objects_soft.h
+@@ -147,6 +147,14 @@ namespace eka2l1::drivers {
+             return mag_filter_ == filter_option::nearest;
+         }
+ 
++        /**
++         * Whether fetch() returns the stored RGBA unchanged (no channel swizzle).
++         */
++        bool has_identity_swizzle() const {
++            return (swizzle_[0] == channel_swizzle::red) && (swizzle_[1] == channel_swizzle::green) && (swizzle_[2] == channel_swizzle::blue)
++                && (swizzle_[3] == channel_swizzle::alpha);
++        }
++
+         /**
+          * The stored RGBA of a texel, clamped to the edges.
+          */
+diff --git a/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp b/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
+index 8dfaed1e4..c0bef1598 100755
+--- a/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
++++ b/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
+@@ -263,6 +263,228 @@ namespace eka2l1::drivers {
+         *dest = value;
+     }
+ 
++    // Rows of pixels -----------------------------------------------------------------------------------------------------------
++    //
++    // The same results as write_pixel and blend_pixel, a row at a time: the clipping is a rectangle worked out once, and
++    // the window server's blend formulas are written out with blend_pixel's rounding, (c * f + 127) / 255 a term.
++
++    static inline std::uint32_t soft_mul255(const std::uint32_t c, const std::uint32_t f) {
++        return (c * f + 127) / 255;
++    }
++
++    soft_graphics_driver::blend_kind soft_graphics_driver::current_blend_kind() const {
++        if (!blend_enabled_) {
++            return blend_kind::none;
++        }
++
++        if ((rgb_equation_ != blend_equation::add) || (a_equation_ != blend_equation::add)) {
++            return blend_kind::general;
++        }
++
++        if ((rgb_src_factor_ == blend_factor::frag_out_alpha) && (rgb_dst_factor_ == blend_factor::zero) && (a_src_factor_ == blend_factor::one)
++            && (a_dst_factor_ == blend_factor::zero)) {
++            return blend_kind::premultiply;
++        }
++
++        if ((rgb_src_factor_ == blend_factor::one) && (rgb_dst_factor_ == blend_factor::one_minus_frag_out_alpha)
++            && (a_src_factor_ == blend_factor::one) && (a_dst_factor_ == blend_factor::one_minus_frag_out_alpha)) {
++            return blend_kind::premultiplied_over;
++        }
++
++        if ((rgb_src_factor_ == blend_factor::frag_out_alpha) && (rgb_dst_factor_ == blend_factor::one_minus_frag_out_alpha)
++            && (a_dst_factor_ == blend_factor::one_minus_frag_out_alpha)) {
++            if (a_src_factor_ == blend_factor::one) {
++                return blend_kind::alpha_over;
++            }
++
++            if (a_src_factor_ == blend_factor::frag_out_alpha) {
++                return blend_kind::alpha_over_squared;
++            }
++        }
++
++        return blend_kind::general;
++    }
++
++    std::uint32_t soft_graphics_driver::blend_as(const blend_kind kind, const std::uint32_t source, const std::uint32_t dest) const {
++        const std::uint32_t sa = soft_alpha(source);
++
++        switch (kind) {
++        case blend_kind::none:
++            return source;
++
++        case blend_kind::premultiply:
++            // RGB: c * sa + d * 0; alpha: sa * 1 + d * 0.
++            if (sa == 255) {
++                return source;
++            }
++
++            if (sa == 0) {
++                return 0;
++            }
++
++            return soft_pack(soft_mul255(soft_red(source), sa), soft_mul255(soft_green(source), sa), soft_mul255(soft_blue(source), sa), sa);
++
++        case blend_kind::premultiplied_over: {
++            // Every channel: s * 1 + d * (1 - sa), clamped.
++            if (sa == 255) {
++                return source;
++            }
++
++            const std::uint32_t inv = 255 - sa;
++            return soft_pack(common::min<std::uint32_t>(255, soft_red(source) + soft_mul255(soft_red(dest), inv)),
++                common::min<std::uint32_t>(255, soft_green(source) + soft_mul255(soft_green(dest), inv)),
++                common::min<std::uint32_t>(255, soft_blue(source) + soft_mul255(soft_blue(dest), inv)),
++                common::min<std::uint32_t>(255, sa + soft_mul255(soft_alpha(dest), inv)));
++        }
++
++        case blend_kind::alpha_over:
++        case blend_kind::alpha_over_squared: {
++            // RGB: s * sa + d * (1 - sa); alpha: sa * 1 (or sa * sa) + da * (1 - sa); clamped.
++            const std::uint32_t inv = 255 - sa;
++            const std::uint32_t alpha_term = (kind == blend_kind::alpha_over) ? sa : soft_mul255(sa, sa);
++            return soft_pack(common::min<std::uint32_t>(255, soft_mul255(soft_red(source), sa) + soft_mul255(soft_red(dest), inv)),
++                common::min<std::uint32_t>(255, soft_mul255(soft_green(source), sa) + soft_mul255(soft_green(dest), inv)),
++                common::min<std::uint32_t>(255, soft_mul255(soft_blue(source), sa) + soft_mul255(soft_blue(dest), inv)),
++                common::min<std::uint32_t>(255, alpha_term + soft_mul255(soft_alpha(dest), inv)));
++        }
++
++        case blend_kind::general:
++        default:
++            return blend_pixel(source, dest);
++        }
++    }
++
++    std::uint32_t soft_graphics_driver::color_write_mask() const {
++        std::uint32_t mask = 0;
++        for (int channel = 0; channel < 4; channel++) {
++            if (color_mask_ & (1 << channel)) {
++                mask |= 0xFFu << (channel * 8);
++            }
++        }
++
++        return mask;
++    }
++
++    void soft_graphics_driver::clip_to_target(const soft_texture *target, int &x0, int &y0, int &x1, int &y1) const {
++        x0 = common::max(x0, 0);
++        y0 = common::max(y0, 0);
++        x1 = common::min(x1, target->width());
++        y1 = common::min(y1, target->height());
++
++        if (scissor_enabled_) {
++            x0 = common::max(x0, scissor_.top.x);
++            y0 = common::max(y0, scissor_.top.y);
++            x1 = common::min(x1, scissor_.top.x + scissor_.size.x);
++            y1 = common::min(y1, scissor_.top.y + scissor_.size.y);
++        }
++    }
++
++    void soft_graphics_driver::blit_unrotated(soft_texture *target, const soft_texture *source, const soft_texture *mask, const eka2l1::rect &dest_rect,
++        const eka2l1::rect &source_rect, const float sx_step, const float sy_step, const std::uint32_t modulate, const bool invert_mask,
++        const bool flat_mask, const float mask_scale_x, const float mask_scale_y) {
++        // The destination pixels that pass the viewport (draw_bitmap's test), the target's bounds and the scissor
++        // (write_pixel's), relative to the destination's top left.
++        const int base_x = viewport_.top.x + dest_rect.top.x;
++        const int base_y = viewport_.top.y + dest_rect.top.y;
++        int x0 = viewport_.top.x;
++        int y0 = viewport_.top.y;
++        int x1 = viewport_.top.x + viewport_.size.x;
++        int y1 = viewport_.top.y + viewport_.size.y;
++        clip_to_target(target, x0, y0, x1, y1);
++
++        const int col_begin = common::max(0, x0 - base_x);
++        const int col_end = common::min(dest_rect.size.x, x1 - base_x);
++        const int row_begin = common::max(0, y0 - base_y);
++        const int row_end = common::min(dest_rect.size.y, y1 - base_y);
++        if ((col_begin >= col_end) || (row_begin >= row_end)) {
++            return;
++        }
++
++        // The source (and mask) column each destination column samples: the source x at the pixel's centre,
++        // truncated and clamped as fetch() does, by the same arithmetic as the per-pixel path.
++        const int columns = col_end - col_begin;
++        const int src_w = source->width();
++        const int src_h = source->height();
++        blit_src_cols_.resize(columns);
++        if (mask) {
++            blit_mask_cols_.resize(columns);
++        }
++
++        for (int i = 0; i < columns; i++) {
++            const int x = col_begin + i;
++            const float sx = source_rect.top.x + (static_cast<float>(x) + 0.5f) * sx_step;
++            blit_src_cols_[i] = common::clamp(0, src_w - 1, static_cast<int>(sx));
++            if (mask) {
++                blit_mask_cols_[i] = common::clamp(0, mask->width() - 1, static_cast<int>(sx * mask_scale_x));
++            }
++        }
++
++        // Direct reads from a texture without a swizzle; the rest through fetch(), which also answers for a mask
++        // without pixels (the source has some: draw_bitmap checked).
++        const bool identity_source = source->has_identity_swizzle();
++        const bool direct_mask = mask && mask->has_pixels() && mask->has_identity_swizzle();
++        const bool modulated = (modulate != soft_pack(255, 255, 255, 255));
++        const blend_kind kind = current_blend_kind();
++        const std::uint32_t write_mask = color_write_mask();
++
++        // A plain copy of consecutive source texels: whole rows (memmove: a bitmap may be drawn onto itself).
++        const bool copy_rows = !mask && !modulated && identity_source && (kind == blend_kind::none) && (write_mask == 0xFFFFFFFFu)
++            && (blit_src_cols_[columns - 1] - blit_src_cols_[0] == columns - 1);
++
++        const std::size_t target_w = static_cast<std::size_t>(target->width());
++
++        for (int row = row_begin; row < row_end; row++) {
++            const float sy = source_rect.top.y + (static_cast<float>(row) + 0.5f) * sy_step;
++            const int src_row = common::clamp(0, src_h - 1, static_cast<int>(sy));
++            const std::uint32_t *src_line = source->pixels() + static_cast<std::size_t>(src_row) * src_w;
++            std::uint32_t *dst = target->pixels() + static_cast<std::size_t>(base_y + row) * target_w + (base_x + col_begin);
++
++            if (copy_rows) {
++                std::memmove(dst, src_line + blit_src_cols_[0], static_cast<std::size_t>(columns) * sizeof(std::uint32_t));
++                continue;
++            }
++
++            int mask_row = 0;
++            const std::uint32_t *mask_line = nullptr;
++            if (mask) {
++                mask_row = common::clamp(0, mask->height() - 1, static_cast<int>(sy * mask_scale_y));
++                if (direct_mask) {
++                    mask_line = mask->pixels() + static_cast<std::size_t>(mask_row) * mask->width();
++                }
++            }
++
++            for (int i = 0; i < columns; i++) {
++                std::uint32_t texel = identity_source ? src_line[blit_src_cols_[i]] : source->fetch(blit_src_cols_[i], src_row);
++
++                if (modulated) {
++                    texel = soft_pack((soft_red(texel) * soft_red(modulate) + 127) / 255, (soft_green(texel) * soft_green(modulate) + 127) / 255,
++                        (soft_blue(texel) * soft_blue(modulate) + 127) / 255, (soft_alpha(texel) * soft_alpha(modulate) + 127) / 255);
++                }
++
++                if (mask) {
++                    const std::uint32_t mask_texel = direct_mask ? mask_line[blit_mask_cols_[i]] : mask->fetch(blit_mask_cols_[i], mask_row);
++                    std::uint32_t coverage = soft_red(mask_texel);
++                    if (invert_mask) {
++                        coverage = 255 - coverage;
++                    }
++
++                    if (flat_mask) {
++                        coverage = (coverage > 0) ? 255 : 0;
++                    }
++
++                    texel = (texel & 0x00FFFFFF) | (coverage << 24);
++                }
++
++                std::uint32_t value = (kind == blend_kind::none) ? texel : blend_as(kind, texel, dst[i]);
++                if (write_mask != 0xFFFFFFFFu) {
++                    value = (value & write_mask) | (dst[i] & ~write_mask);
++                }
++
++                dst[i] = value;
++            }
++        }
++    }
++
+     // Commands -----------------------------------------------------------------------------------------------------------------
+ 
+     void soft_graphics_driver::clear(command &cmd) {
+@@ -297,9 +519,21 @@ namespace eka2l1::drivers {
+         if (!scissor_enabled_ && (color_mask_ == 0xF)) {
+             std::fill(target->pixels(), target->pixels() + static_cast<std::size_t>(target->width()) * target->height(), color);
+         } else {
+-            for (int y = 0; y < target->height(); y++) {
+-                for (int x = 0; x < target->width(); x++) {
+-                    write_pixel(target, x, y, color);
++            int x0 = 0;
++            int y0 = 0;
++            int x1 = target->width();
++            int y1 = target->height();
++            clip_to_target(target, x0, y0, x1, y1);
++
++            const std::uint32_t write_mask = color_write_mask();
++            for (int y = y0; y < y1; y++) {
++                std::uint32_t *row = target->pixels() + static_cast<std::size_t>(y) * target->width();
++                if (write_mask == 0xFFFFFFFFu) {
++                    std::fill(row + x0, row + x1, color);
++                } else {
++                    for (int x = x0; x < x1; x++) {
++                        row[x] = (color & write_mask) | (row[x] & ~write_mask);
++                    }
+                 }
+             }
+         }
+@@ -324,9 +558,38 @@ namespace eka2l1::drivers {
+         const int x1 = common::min(viewport_.top.x + rect_in_viewport.top.x + rect_in_viewport.size.x, viewport_.top.x + viewport_.size.x);
+         const int y1 = common::min(viewport_.top.y + rect_in_viewport.top.y + rect_in_viewport.size.y, viewport_.top.y + viewport_.size.y);
+ 
+-        for (int y = y0; y < y1; y++) {
+-            for (int x = x0; x < x1; x++) {
+-                write_pixel(target, x, y, color);
++        if (region_enabled_) {
++            for (int y = y0; y < y1; y++) {
++                for (int x = x0; x < x1; x++) {
++                    write_pixel(target, x, y, color);
++                }
++            }
++
++            return;
++        }
++
++        int cx0 = x0;
++        int cy0 = y0;
++        int cx1 = x1;
++        int cy1 = y1;
++        clip_to_target(target, cx0, cy0, cx1, cy1);
++
++        const blend_kind kind = current_blend_kind();
++        const std::uint32_t write_mask = color_write_mask();
++        for (int y = cy0; y < cy1; y++) {
++            std::uint32_t *row = target->pixels() + static_cast<std::size_t>(y) * target->width();
++            if ((kind == blend_kind::none) && (write_mask == 0xFFFFFFFFu)) {
++                std::fill(row + cx0, row + cx1, color);
++                continue;
++            }
++
++            for (int x = cx0; x < cx1; x++) {
++                std::uint32_t value = (kind == blend_kind::none) ? color : blend_as(kind, color, row[x]);
++                if (write_mask != 0xFFFFFFFFu) {
++                    value = (value & write_mask) | (row[x] & ~write_mask);
++                }
++
++                row[x] = value;
+             }
+         }
+     }
+@@ -461,9 +724,16 @@ namespace eka2l1::drivers {
+         const float sx_step = static_cast<float>(source_rect.size.x) / static_cast<float>(dest_rect.size.x);
+         const float sy_step = static_cast<float>(source_rect.size.y) / static_cast<float>(dest_rect.size.y);
+ 
+-        // Fast path: no rotation. Nearest sampling at the centre of each destination pixel.
++        // No rotation: nearest sampling at the centre of each destination pixel. Without a clip region, by rows; with
++        // one, pixel by pixel through write_pixel.
+         const float normalized_rotation = std::fmod(std::fabs(rotation), 360.0f);
+         if (normalized_rotation < 0.01f) {
++            if (!region_enabled_) {
++                blit_unrotated(target, source, mask, dest_rect, source_rect, sx_step, sy_step, modulate, invert_mask, flat_mask, mask_scale_x,
++                    mask_scale_y);
++                return;
++            }
++
+             for (int y = 0; y < dest_rect.size.y; y++) {
+                 const int ty = viewport_.top.y + dest_rect.top.y + y;
+                 if ((ty < viewport_.top.y) || (ty >= viewport_.top.y + viewport_.size.y)) {
+diff --git a/src/emu/drivers/src/graphics/backend/soft/objects_soft.cpp b/src/emu/drivers/src/graphics/backend/soft/objects_soft.cpp
+index 1e1ab0858..f106b836e 100755
+--- a/src/emu/drivers/src/graphics/backend/soft/objects_soft.cpp
++++ b/src/emu/drivers/src/graphics/backend/soft/objects_soft.cpp
+@@ -483,10 +483,39 @@ namespace eka2l1::drivers {
+         const std::size_t row_bytes = (type == texture_format::rgba) ? static_cast<std::size_t>(size.x) * 4
+                                                                      : ((static_cast<std::size_t>(size.x) * 2 + 3) & ~std::size_t(3));
+ 
++        // A row at a time when the source has pixels and the columns lie inside it (a copy, or one conversion loop);
++        // otherwise texel by texel, clamped to the edges.
++        const bool columns_inside = source->has_pixels() && (pos.x >= 0) && (pos.x + size.x <= source->width());
++
+         for (int y = 0; y < size.y; y++) {
+             const int sy = pos.y + (flip_rows ? (size.y - 1 - y) : y);
+             std::uint8_t *row = buffer_ptr + static_cast<std::size_t>(y) * row_bytes;
+ 
++            if (columns_inside) {
++                const std::uint32_t *line = source->pixels() + static_cast<std::size_t>(common::clamp(0, source->height() - 1, sy)) * source->width()
++                    + pos.x;
++
++                if (type == texture_format::rgba) {
++                    std::memcpy(row, line, static_cast<std::size_t>(size.x) * 4);
++                } else if (type == texture_format::rgb) {
++                    for (int x = 0; x < size.x; x++) {
++                        const std::uint32_t p = line[x];
++                        const std::uint16_t packed = static_cast<std::uint16_t>(((soft_red(p) & 0xF8) << 8) | ((soft_green(p) & 0xFC) << 3)
++                            | (soft_blue(p) >> 3));
++                        std::memcpy(row + static_cast<std::size_t>(x) * 2, &packed, 2);
++                    }
++                } else {
++                    for (int x = 0; x < size.x; x++) {
++                        const std::uint32_t p = line[x];
++                        const std::uint16_t packed = static_cast<std::uint16_t>(((soft_red(p) / 17) << 12) | ((soft_green(p) / 17) << 8)
++                            | ((soft_blue(p) / 17) << 4) | (soft_alpha(p) / 17));
++                        std::memcpy(row + static_cast<std::size_t>(x) * 2, &packed, 2);
++                    }
++                }
++
++                continue;
++            }
++
+             for (int x = 0; x < size.x; x++) {
+                 const std::uint32_t p = source->fetch_raw(pos.x + x, sy);
+ 

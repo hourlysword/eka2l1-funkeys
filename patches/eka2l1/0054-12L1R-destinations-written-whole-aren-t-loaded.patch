@@ -1,0 +1,467 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Fri, 30 Oct 2026 16:01:10 -0400
+Subject: [PATCH] 12L1R: destinations written whole aren't loaded
+
+The register cache loaded a guest register into its host register whenever
+an instruction mapped it, even to write it: a load's target, an ALU result or
+a multiply's destination was loaded first and overwritten at once. Before
+each ARM instruction, a decoder now works out the guest registers it reads
+and the ones it writes whole (ARMv4T's instructions, CLZ, MOVW and MOVT;
+anything else reads them all and writes none), and a register written whole
+without being read is mapped for writing without its load. In a conditional
+stretch the write happens on the stretch's path, which is brought back to the
+other path's state where the stretch ends, as before. Should a translation
+give up before writing (the exception handlers), those registers are let go
+unstored. EKA2L1_12L1R_WRITE_ONLY=0 loads them as before.
+
+The differential test's multiplies include UMULL, UMLAL, SMULL and SMLAL.
+---
+ src/emu/cpu/include/cpu/12l1r/reg_cache.h     |  24 ++
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |  17 ++
+ src/emu/cpu/src/12l1r/block_gen.cpp           |   3 +
+ src/emu/cpu/src/12l1r/reg_cache.cpp           |  32 ++-
+ .../cpu/src/12l1r/tests/r12l1_difftest.cpp    |  10 +
+ src/emu/cpu/src/12l1r/visit_session.cpp       | 239 ++++++++++++++++++
+ 6 files changed, 323 insertions(+), 2 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/reg_cache.h b/src/emu/cpu/include/cpu/12l1r/reg_cache.h
+index 5dfa81f77..0412c6886 100644
+--- a/src/emu/cpu/include/cpu/12l1r/reg_cache.h
++++ b/src/emu/cpu/include/cpu/12l1r/reg_cache.h
+@@ -32,6 +32,14 @@ namespace eka2l1::arm::r12l1 {
+         ALLOCATE_FLAG_DIRTY = 1 << 1
+     };
+ 
++    // The guest instruction being translated, as the register cache sees it: visit_session::begin_instruction fills
++    // it before each instruction, and the cache and its copies (a stretch's start, the snapshots for out-of-line code)
++    // point at the one instance.
++    struct instruction_regs {
++        std::uint16_t write_only = 0; ///< Guest registers it writes whole without reading them: mapped unloaded
++        std::uint16_t unloaded = 0; ///< Those mapped so, dropped unstored should the translation give up before writing
++    };
++
+     class reg_cache {
+     private:
+         static constexpr std::uint32_t HOST_GPRS_LENGTH = 16;
+@@ -42,6 +50,7 @@ namespace eka2l1::arm::r12l1 {
+ 
+         std::uint32_t time_;
+         dashixiong_block *big_block_;
++        instruction_regs *now_ = nullptr;
+ 
+     protected:
+         bool load_gpr_to_host(common::armgen::arm_reg dest_reg, common::armgen::arm_reg source_guest_reg);
+@@ -54,6 +63,21 @@ namespace eka2l1::arm::r12l1 {
+     public:
+         explicit reg_cache(dashixiong_block *bblock);
+ 
++        // Where the information on the instruction being translated is (visit_session's)
++        void attach(instruction_regs *now) {
++            now_ = now;
++        }
++
++        // Whether the instruction being translated writes the guest register whole without reading it
++        bool write_only(const common::armgen::arm_reg guest_reg) const {
++            return now_ && (guest_reg >= common::armgen::R0) && (guest_reg < common::armgen::R15)
++                && (now_->write_only & (1u << (guest_reg - common::armgen::R0)));
++        }
++
++        // The registers the instruction mapped unloaded, let go unstored: its translation gave up before writing them
++        // (it runs again elsewhere, or raises an exception, from the core state)
++        void discard_unloaded();
++
+         /**
+          * @brief       Map a guest register to host register.
+          * 
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index b0aca40ff..51e87e032 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -62,6 +62,16 @@ namespace eka2l1::arm::r12l1 {
+         std::vector<stack_run_access> accesses_;
+     };
+ 
++    // What an ARM instruction does with the guest's general registers, for the register cache
++    // (visit_session::begin_instruction): the ones it reads and the ones it writes whole, PC left out of both
++    struct arm_reg_usage {
++        std::uint16_t reads = 0xFFFF; ///< (all of them, for an instruction not understood)
++        std::uint16_t writes = 0;
++        bool known = false;
++        bool ends_block = true; ///< A branch, or a write of PC under no condition: what follows is another block's
++        bool conditional = false; ///< Its writes may not happen
++    };
++
+     class visit_session {
+     protected:
+         common::cc_flags flag_;
+@@ -88,6 +98,9 @@ namespace eka2l1::arm::r12l1 {
+         bool region_exited_ = false; ///< The stretch's own path has left the block (an exit was emitted in it)
+         bool host_flags_clobbered_ = false; ///< The host flags don't hold the guest's (an access left them for the next)
+ 
++        // The guest instruction being translated, for the register cache (begin_instruction)
++        instruction_regs instruction_regs_;
++
+         void open_region(common::cc_flags cc);
+         void close_region();
+ 
+@@ -120,6 +133,10 @@ namespace eka2l1::arm::r12l1 {
+         explicit visit_session(dashixiong_block *bro, translated_block *crr);
+         bool condition_passed(common::cc_flags cc, const bool force_end_last = false);
+ 
++        // Before each guest instruction's translation: what the register cache is to know of it (ARM code; in Thumb
++        // code the cache loads every destination, as before)
++        void begin_instruction(const vaddress addr, const std::uint32_t inst, const bool thumb);
++
+         common::armgen::arm_reg emit_address_lookup(common::armgen::arm_reg base, const bool for_read,
+             std::uint8_t **lookup_route = nullptr);
+ 
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index aa128d924..ad6fdba4a 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -1054,6 +1054,9 @@ namespace eka2l1::arm::r12l1 {
+                 inst_size = 4;
+             }
+ 
++            // What the register cache is to know of the instruction and of the code after it
++            visitor->begin_instruction(addr + block->size_, inst, is_thumb);
++
+ #if R12L1_ENABLE_FUZZ
+             visitor->emit_fuzzing_execs(is_thumb ? (inst_size / 2) : 1);
+ #endif
+diff --git a/src/emu/cpu/src/12l1r/reg_cache.cpp b/src/emu/cpu/src/12l1r/reg_cache.cpp
+index dd5bdfa73..079b5e186 100644
+--- a/src/emu/cpu/src/12l1r/reg_cache.cpp
++++ b/src/emu/cpu/src/12l1r/reg_cache.cpp
+@@ -122,6 +122,30 @@ namespace eka2l1::arm::r12l1 {
+         }
+     }
+ 
++    void reg_cache::discard_unloaded() {
++        if (!now_) {
++            return;
++        }
++
++        for (int i = 0; i < 15; i++) {
++            if (!(now_->unloaded & (1u << i))) {
++                continue;
++            }
++
++            guest_register_info &info = guest_gpr_infos_[i];
++            if (info.curr_location_ & GUEST_REGISTER_LOC_HOST_REG) {
++                host_gpr_infos_[info.host_reg_].dirty_ = false;
++                host_gpr_infos_[info.host_reg_].guest_mapped_reg_ = common::armgen::INVALID_REG;
++            }
++
++            info.curr_location_ = GUEST_REGISTER_LOC_MEM;
++            info.host_reg_ = common::armgen::INVALID_REG;
++            info.last_use_ = 0;
++        }
++
++        now_->unloaded = 0;
++    }
++
+     bool reg_cache::load_gpr_to_host(common::armgen::arm_reg dest_reg, common::armgen::arm_reg source_guest_reg) {
+         if ((dest_reg < common::armgen::R0) || (dest_reg >= common::armgen::R15)) {
+             LOG_ERROR(CPU_12L1R, "Invalid register to load from!");
+@@ -346,8 +370,12 @@ namespace eka2l1::arm::r12l1 {
+             return new_baby;
+         }
+ 
+-        // Load the register data to it
+-        if (!load_gpr_to_host(new_baby, mee)) {
++        // Load the register data to it; unless the instruction writes it whole before anything reads it
++        // (visit_session::begin_instruction): its old value would go unread
++        const std::uint32_t guest_bit = 1u << (mee - common::armgen::R0);
++        if ((allocate_flags & ALLOCATE_FLAG_DIRTY) && now_ && (now_->write_only & guest_bit)) {
++            now_->unloaded |= guest_bit;
++        } else if (!load_gpr_to_host(new_baby, mee)) {
+             LOG_WARN(CPU_12L1R, "Loading register value to mapped failed!");
+         }
+ 
+diff --git a/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp b/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
+index b0f3e58ef..c3a4f6f46 100755
+--- a/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
++++ b/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
+@@ -283,6 +283,16 @@ namespace {
+         if (rm == rd) rm = (rd == A_PTR1) ? A_PTR2 : A_PTR1;
+         const std::uint32_t rs = a_anyreg(r);
+         const std::uint32_t s = r.flip() ? 1u : 0u;
++        if (r.range(3) == 0) {
++            // UMULL, UMLAL, SMULL, SMLAL: RdHi, RdLo and Rm all different
++            const std::uint32_t hi = rd;
++            std::uint32_t lo = a_wreg(r);
++            while (lo == hi) lo = a_wreg(r);
++            std::uint32_t rm2 = a_anyreg(r);
++            while ((rm2 == hi) || (rm2 == lo)) rm2 = a_anyreg(r);
++            return (a_cond(r) << 28) | (1u << 23) | (r.range(4) << 21) | (s << 20) | (hi << 16) | (lo << 12)
++                | (rs << 8) | (9u << 4) | rm2;
++        }
+         if (r.flip()) {
+             const std::uint32_t rn = a_anyreg(r);
+             return (a_cond(r) << 28) | (1u << 21) | (s << 20) | (rd << 16) | (rn << 12) | (rs << 8) | (9u << 4) | rm;
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index 3d06b4582..57e18fed3 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -127,6 +127,8 @@ namespace eka2l1::arm::r12l1 {
+         , float_marker_(bro)
+         , region_entry_cache_(bro)
+         , region_entry_floats_(bro) {
++        reg_supplier_.attach(&instruction_regs_);
++        region_entry_cache_.attach(&instruction_regs_);
+     }
+ 
+     // EKA2L1_12L1R_ONE_CONDITION=1: a change of condition ends the block, as it did before blocks held stretches of
+@@ -139,6 +141,239 @@ namespace eka2l1::arm::r12l1 {
+         return one;
+     }
+ 
++    // EKA2L1_12L1R_WRITE_ONLY=0: a guest register an instruction writes whole is loaded first all the same, as before
++    // (measurements)
++    static bool write_only_enabled() {
++        static const bool enabled = []() {
++            const char *value = std::getenv("EKA2L1_12L1R_WRITE_ONLY");
++            return !value || (value[0] != '0');
++        }();
++        return enabled;
++    }
++
++    namespace {
++        constexpr std::uint32_t reg_bit(const std::uint32_t reg) {
++            return 1u << reg;
++        }
++
++        // What an ARM instruction does with the guest's general registers: ARMv4T's instructions (the N-Gage's) and
++        // CLZ, MOVW, MOVT. Conservative: anything else reads them all, writes none and ends what is known of the block.
++        arm_reg_usage decode_arm_reg_usage(const std::uint32_t inst) {
++            arm_reg_usage usage;
++
++            const std::uint32_t cond = inst >> 28;
++            if (cond == 0xF) {
++                // The unconditional space (PLD, BLX and the like)
++                return usage;
++            }
++
++            const std::uint32_t op = (inst >> 25) & 0b111;
++            const std::uint32_t rn = (inst >> 16) & 0xF;
++            const std::uint32_t rd = (inst >> 12) & 0xF;
++            const std::uint32_t rs = (inst >> 8) & 0xF;
++            const std::uint32_t rm = inst & 0xF;
++            const bool p = (inst & (1 << 24)) != 0;
++            const bool w = (inst & (1 << 21)) != 0;
++            const bool l = (inst & (1 << 20)) != 0;
++
++            std::uint32_t reads = 0;
++            std::uint32_t writes = 0;
++            bool branch = false;
++
++            switch (op) {
++            case 0b000:
++            case 0b001:
++                if ((op == 0b000) && ((inst & 0x90) == 0x90)) {
++                    if ((inst & 0x60) != 0) {
++                        // LDRH, STRH, LDRSB, LDRSH, LDRD (L clear, SH 10), STRD (L clear, SH 11); bit 22: an immediate
++                        // offset. P clear and W set: not looked into.
++                        if (!p && w) {
++                            return usage;
++                        }
++
++                        const std::uint32_t sh = (inst >> 5) & 0b11;
++                        reads = reg_bit(rn) | ((inst & (1 << 22)) ? 0 : reg_bit(rm));
++
++                        if (l) {
++                            writes = reg_bit(rd);
++                        } else if (sh == 0b01) {
++                            reads |= reg_bit(rd);
++                        } else {
++                            if ((rd & 1) || (rd == 14)) {
++                                return usage;
++                            }
++
++                            const std::uint32_t pair = reg_bit(rd) | reg_bit(rd + 1);
++                            if (sh == 0b10) {
++                                writes = pair;
++                            } else {
++                                reads |= pair;
++                            }
++                        }
++
++                        if (!p || w) {
++                            writes |= reg_bit(rn);
++                        }
++                        break;
++                    }
++
++                    if ((inst & 0x0FC000F0) == 0x00000090) {
++                        // MUL, MLA: the destination in bits 16-19, MLA's addend in bits 12-15
++                        reads = reg_bit(rm) | reg_bit(rs) | ((inst & (1 << 21)) ? reg_bit(rd) : 0);
++                        writes = reg_bit(rn);
++                        break;
++                    }
++
++                    if ((inst & 0x0F8000F0) == 0x00800090) {
++                        // UMULL, UMLAL, SMULL, SMLAL: RdHi in bits 16-19, RdLo in 12-15, both read by the accumulating
++                        // forms
++                        if (rn == rd) {
++                            return usage;
++                        }
++
++                        reads = reg_bit(rm) | reg_bit(rs) | ((inst & (1 << 21)) ? (reg_bit(rn) | reg_bit(rd)) : 0);
++                        writes = reg_bit(rn) | reg_bit(rd);
++                        break;
++                    }
++
++                    // SWP, the exclusives and the rest of that space
++                    return usage;
++                }
++
++                if ((inst & 0x01900000) == 0x01000000) {
++                    // TST, TEQ, CMP, CMN without S: the miscellaneous instructions (MRS, MSR, BX, CLZ...), MOVW, MOVT
++                    if ((op == 0b000) && ((inst & 0x0FFFFFF0) == 0x012FFF10)) {
++                        // BX
++                        reads = reg_bit(rm);
++                        branch = true;
++                        break;
++                    }
++
++                    if ((op == 0b000) && ((inst & 0x0FFFFFF0) == 0x012FFF30)) {
++                        // BLX (register)
++                        reads = reg_bit(rm);
++                        writes = reg_bit(14);
++                        branch = true;
++                        break;
++                    }
++
++                    if ((op == 0b000) && ((inst & 0x0FFF0FF0) == 0x016F0F10)) {
++                        // CLZ
++                        reads = reg_bit(rm);
++                        writes = reg_bit(rd);
++                        break;
++                    }
++
++                    if ((op == 0b001) && ((inst & 0x0FF00000) == 0x03000000)) {
++                        // MOVW
++                        writes = reg_bit(rd);
++                        break;
++                    }
++
++                    if ((op == 0b001) && ((inst & 0x0FF00000) == 0x03400000)) {
++                        // MOVT keeps the low half
++                        reads = reg_bit(rd);
++                        writes = reg_bit(rd);
++                        break;
++                    }
++
++                    return usage;
++                }
++
++                {
++                    // The data processing instructions: MOV and MVN read no Rn, TST, TEQ, CMP and CMN write no Rd
++                    const std::uint32_t opcode = (inst >> 21) & 0xF;
++                    if ((opcode != 0b1101) && (opcode != 0b1111)) {
++                        reads = reg_bit(rn);
++                    }
++
++                    if (op == 0b000) {
++                        reads |= reg_bit(rm) | ((inst & (1 << 4)) ? reg_bit(rs) : 0);
++                    }
++
++                    if ((opcode >> 2) != 0b10) {
++                        writes = reg_bit(rd);
++                    }
++                }
++                break;
++
++            case 0b010:
++            case 0b011:
++                // LDR, STR, LDRB, STRB; bit 4 with a register offset: the media instructions. P clear and W set: the
++                // T forms (user mode accesses).
++                if (((op == 0b011) && (inst & (1 << 4))) || (!p && w)) {
++                    return usage;
++                }
++
++                reads = reg_bit(rn) | ((op == 0b011) ? reg_bit(rm) : 0);
++                if (l) {
++                    writes = reg_bit(rd);
++                } else {
++                    reads |= reg_bit(rd);
++                }
++
++                if (!p || w) {
++                    writes |= reg_bit(rn);
++                }
++                break;
++
++            case 0b100: {
++                // LDM, STM, PUSH, POP; not the ^ forms (user registers, or the CPSR restored with PC)
++                const std::uint32_t list = inst & 0xFFFF;
++                if ((inst & (1 << 22)) || (list == 0)) {
++                    return usage;
++                }
++
++                reads = reg_bit(rn) | (l ? 0 : list);
++                writes = (l ? list : 0) | (w ? reg_bit(rn) : 0);
++                break;
++            }
++
++            case 0b101:
++                // B, BL
++                writes = (inst & (1 << 24)) ? reg_bit(14) : 0;
++                branch = true;
++                break;
++
++            default:
++                if ((inst & 0x0F000000) == 0x0F000000) {
++                    // SVC: the block ends (the kernel reads the registers from the core state)
++                    branch = true;
++                    break;
++                }
++
++                // Coprocessor instructions and their loads and stores
++                return usage;
++            }
++
++            usage.known = true;
++            usage.conditional = (cond != 0xE);
++            usage.reads = static_cast<std::uint16_t>(reads & 0x7FFF);
++            usage.writes = static_cast<std::uint16_t>(writes & 0x7FFF);
++
++            // A write of PC under no condition ends the block as a branch does; under one, the block goes on past it
++            usage.ends_block = branch || ((writes & reg_bit(15)) && !usage.conditional);
++            return usage;
++        }
++    }
++
++    void visit_session::begin_instruction(const vaddress addr, const std::uint32_t inst, const bool thumb) {
++        instruction_regs &now = instruction_regs_;
++        now.write_only = 0;
++        now.unloaded = 0;
++
++        if (thumb) {
++            return;
++        }
++
++        const arm_reg_usage current = decode_arm_reg_usage(inst);
++
++        // The registers it writes whole without reading them: their old values needn't be loaded
++        if (current.known && write_only_enabled()) {
++            now.write_only = current.writes & ~current.reads;
++        }
++    }
++
+     // The guest instructions of a block form stretches of one condition each. A conditional stretch is skipped by a
+     // branch on the inverse condition (open_region); where it ends (another condition, or the same one after the
+     // stretch changed the flags), its path is brought back to the state of the path that skipped it (close_region),
+@@ -1898,6 +2133,10 @@ namespace eka2l1::arm::r12l1 {
+     }
+ 
+     void visit_session::sync_state() {
++        // Only the exception and system call handlers come here, before the instruction has run: the registers it
++        // mapped unloaded hold nothing yet
++        reg_supplier_.discard_unloaded();
++
+         big_block_->emit_cpsr_save();
+         emit_fpscr_save();
+ 

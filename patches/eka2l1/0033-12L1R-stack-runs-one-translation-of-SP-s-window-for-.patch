@@ -1,0 +1,852 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Thu, 29 Oct 2026 00:13:45 -0400
+Subject: [PATCH] 12L1R: stack runs: one translation of SP's window for a run
+ of stack accesses
+
+Game A's 3D code keeps its locals on the stack: in the first room and the
+outdoor scenes 28-29% of the guest instructions run are loads and stores at
+[sp, #imm], over half of them in runs of ten or more within a block, and each
+did a TLB lookup of its own (about 9 host instructions).
+
+A run is a stretch of a block's ARM code in which SP changes only by amounts
+known when translating (ADD/SUB SP, SP, #imm, push and pop, writeback by an
+immediate). Its first [sp, #imm] access analyses it ahead (conservatively:
+anything that could set SP otherwise, a branch or another condition ends it)
+and translates the whole window the run touches once: the low end looked up in
+the TLB and the window checked to lie in its page; SP's host address is then
+kept in R11, which recompiled code never allocated and C++ calls keep. Each
+access of the run is a single host load or store from it.
+
+A miss, or a window across a page boundary, goes out of line to
+resolve_stack_window, which also takes a window over two pages when both are
+present and contiguous on the host (a chunk is one host reservation). Should
+that fail too, the block is left before the run, with the guest's state as the
+register cache had it there (a snapshot taken when translating); no run starts
+in that stretch again, and the blocks holding it are translated again at the
+next dispatch, so the way out is taken once per run.
+EKA2L1_12L1R_STACK_RUNS=0 turns the runs off; EKA2L1_12L1R_STACK_TEST=N sends
+every run through resolve_stack_window and fails every Nth (the way out
+tested with N 1 and 3: the main menu's picture byte for byte the same).
+
+The console, outdoors: 8.0 to 10.5 frames a second, the screen byte for byte
+the same. The main menu under qemu-arm: 20.55 to 19.80 M instructions a frame.
+---
+ src/emu/cpu/include/cpu/12l1r/block_gen.h     |  28 +
+ src/emu/cpu/include/cpu/12l1r/reg_loc.h       |   5 +
+ src/emu/cpu/include/cpu/12l1r/visit_session.h |  29 +
+ src/emu/cpu/src/12l1r/block_gen.cpp           |  90 +++
+ src/emu/cpu/src/12l1r/visit_session.cpp       | 534 +++++++++++++++++-
+ 5 files changed, 683 insertions(+), 3 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/block_gen.h b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+index 8e76061ba..bc61636eb 100644
+--- a/src/emu/cpu/include/cpu/12l1r/block_gen.h
++++ b/src/emu/cpu/include/cpu/12l1r/block_gen.h
+@@ -28,6 +28,7 @@
+ 
+ #include <cstdint>
+ #include <map>
++#include <vector>
+ 
+ namespace eka2l1::arm {
+     class r12l1_core;
+@@ -155,5 +156,32 @@ namespace eka2l1::arm::r12l1 {
+         // Whether the ARM instruction at addr is a load or store that emit_memory_access or emit_memory_access_chain
+         // translates (neither reads the host flags before its own compares overwrite them); false if unreadable
+         bool is_arm_memory_access(const vaddress addr);
++
++        // The guest code word at addr, as the recompiler reads code; false if unreadable
++        bool read_code_word(const vaddress addr, std::uint32_t &word);
++
++        // Stack runs (visit_session::emit_stack_run_prologue). For the guest window [low, low + size): the host
++        // address of low minus low in the low word and 1 in the high word, when both ends of the window are present
++        // with the permission (write, or read) and the window is contiguous on the host (a chunk is one host
++        // reservation); their pages are in the TLB then. Otherwise 0: no run starts in [run_addr, run_end) from then
++        // on, and the blocks holding run_addr are translated again at the next dispatch (get_block), once the block
++        // being run has left.
++        std::uint64_t resolve_stack_window(const vaddress low, const std::uint32_t size, const bool write,
++            const vaddress run_addr, const vaddress run_end);
++
++        bool stack_run_allowed(const vaddress run_addr) const;
++
++        // EKA2L1_12L1R_STACK_TEST=N (tests): every run's prologue goes through resolve_stack_window, which fails
++        // every Nth time, so that the block leaves before the run
++        bool stack_test_mode() const {
++            return stack_test_period_ != 0;
++        }
++
++    private:
++        std::map<vaddress, vaddress> failed_stack_runs_; // start -> end of each run whose window failed
++        std::vector<vaddress> stack_flushes_; // the blocks to translate again, by an address in them
++        bool stack_runs_enabled_ = true;
++        std::uint32_t stack_test_period_ = 0;
++        std::uint32_t stack_test_count_ = 0;
+     };
+ }
+\ No newline at end of file
+diff --git a/src/emu/cpu/include/cpu/12l1r/reg_loc.h b/src/emu/cpu/include/cpu/12l1r/reg_loc.h
+index b5b9f22ba..eab84b4f2 100644
+--- a/src/emu/cpu/include/cpu/12l1r/reg_loc.h
++++ b/src/emu/cpu/include/cpu/12l1r/reg_loc.h
+@@ -59,6 +59,11 @@ namespace eka2l1::arm::r12l1 {
+     static constexpr common::armgen::arm_reg ALWAYS_SCRATCH1 = common::armgen::arm_reg::R0;
+     static constexpr common::armgen::arm_reg ALWAYS_SCRATCH2 = common::armgen::arm_reg::R14;
+ 
++    // The host address of the guest's SP at the start of a run of stack accesses (visit_session's stack runs). Never
++    // given to guest registers (not in ALLOCATEABLE_GPRS), saved by the dispatcher and kept by C++ calls, so it holds
++    // across a run whatever the register cache does.
++    static constexpr common::armgen::arm_reg STACK_HOST_REG = common::armgen::arm_reg::R11;
++
+     static common::armgen::arm_reg ALLOCATEABLE_GPRS[] = {
+         common::armgen::R1, common::armgen::R2, common::armgen::R3, common::armgen::R4,
+         common::armgen::R5, common::armgen::R6, common::armgen::R12
+diff --git a/src/emu/cpu/include/cpu/12l1r/visit_session.h b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+index 350d85ef1..d15c2380f 100644
+--- a/src/emu/cpu/include/cpu/12l1r/visit_session.h
++++ b/src/emu/cpu/include/cpu/12l1r/visit_session.h
+@@ -47,6 +47,21 @@ namespace eka2l1::arm::r12l1 {
+ 
+     void dashixiong_print_22debug(const std::uint32_t val);
+ 
++    // A run of stack accesses in ARM code (visit_session::emit_stack_run_prologue)
++    struct stack_run_access {
++        vaddress addr_;
++        std::int32_t offset_; ///< From SP as it is at the run's start
++    };
++
++    struct stack_run {
++        vaddress start_ = 0;
++        vaddress end_ = 0; ///< The first address after the instructions the analysis took in
++        std::int32_t low_ = 0; ///< The window the accesses touch, from SP at the start
++        std::int32_t high_ = 0; ///< (exclusive)
++        bool any_store_ = false;
++        std::vector<stack_run_access> accesses_;
++    };
++
+     class visit_session {
+     protected:
+         common::cc_flags flag_;
+@@ -63,6 +78,20 @@ namespace eka2l1::arm::r12l1 {
+         // Code emitted after the block's end, out of line: the slow paths of memory accesses (finalize)
+         std::vector<std::function<void()>> far_code_;
+ 
++        // The stack run being translated; active once its prologue is emitted (STACK_HOST_REG holds SP's host
++        // address as at its start). No run starts below stack_scan_end_ (analysed already).
++        stack_run stack_run_;
++        bool stack_run_active_ = false;
++        vaddress stack_scan_end_ = 0;
++
++        bool analyse_stack_run(const vaddress start, stack_run &run);
++        bool stack_run_member(const vaddress addr, std::int32_t &offset);
++        bool in_stack_run(const vaddress addr) const;
++        void emit_stack_run_prologue();
++        bool emit_stack_access(common::armgen::arm_reg target, common::armgen::arm_reg target_2, const std::int32_t offset,
++            const std::uint8_t bit_count, const bool is_signed, const bool read, const bool add, const bool writeback,
++            const std::uint32_t imm);
++
+ #if R12L1_ENABLE_FUZZ
+         std::uint8_t *fuzz_jump_ptr = nullptr;
+         std::uint8_t *fuzz_end = nullptr;
+diff --git a/src/emu/cpu/src/12l1r/block_gen.cpp b/src/emu/cpu/src/12l1r/block_gen.cpp
+index 29f9ae43a..9e2108c35 100644
+--- a/src/emu/cpu/src/12l1r/block_gen.cpp
++++ b/src/emu/cpu/src/12l1r/block_gen.cpp
+@@ -23,6 +23,7 @@
+ #include <cpu/12l1r/core_state.h>
+ #include <cpu/12l1r/exclusive_monitor.h>
+ #include <cpu/12l1r/reg_loc.h>
++#include <cpu/12l1r/tlb.h>
+ 
+ #include <cpu/12l1r/arm_visitor.h>
+ #include <cpu/12l1r/encoding/arm.h>
+@@ -36,6 +37,8 @@
+ #include <common/log.h>
+ #include <common/profmap.h>
+ 
++#include <cstdlib>
++
+ namespace eka2l1::arm::r12l1 {
+     static constexpr std::size_t MAX_CODE_SPACE_BYTES = common::MB(32);
+ 
+@@ -91,6 +94,18 @@ namespace eka2l1::arm::r12l1 {
+                 }
+             }
+         });
++
++        // EKA2L1_12L1R_STACK_RUNS=0 turns the stack fast path off (measurements); EKA2L1_12L1R_STACK_TEST=N tests its
++        // way out (stack_test_mode)
++        const char *stack_runs = std::getenv("EKA2L1_12L1R_STACK_RUNS");
++        stack_runs_enabled_ = !(stack_runs && (stack_runs[0] == '0'));
++
++        const char *stack_test = std::getenv("EKA2L1_12L1R_STACK_TEST");
++        stack_test_period_ = stack_test ? static_cast<std::uint32_t>(std::strtoul(stack_test, nullptr, 0)) : 0;
++
++        if (!stack_runs_enabled_ || stack_test_period_) {
++            LOG_INFO(CPU_12L1R, "Stack runs: {}, test period {}", stack_runs_enabled_ ? "on" : "off", stack_test_period_);
++        }
+     }
+ 
+     static void dashixiong_print_debug(const std::uint32_t val) {
+@@ -295,6 +310,15 @@ namespace eka2l1::arm::r12l1 {
+     }
+ 
+     translated_block *dashixiong_block::get_block(const vaddress addr) {
++        // Blocks with a stack run that failed (resolve_stack_window): no block runs now, so they can go
++        if (!stack_flushes_.empty()) {
++            for (const vaddress run_addr : stack_flushes_) {
++                flush_range(run_addr, run_addr + 4);
++            }
++
++            stack_flushes_.clear();
++        }
++
+         return cache_.lookup_block(addr);
+     }
+ 
+@@ -307,6 +331,72 @@ namespace eka2l1::arm::r12l1 {
+             - reinterpret_cast<const std::uint8_t *>(&parent_->jit_state_));
+     }
+ 
++    bool dashixiong_block::read_code_word(const vaddress addr, std::uint32_t &word) {
++        return parent_->read_code(addr, &word);
++    }
++
++    // One end of a stack window: read as an access reads (the MMU then puts its page in the TLB), and its TLB entry
++    // checked for the permission. The host address, or null.
++    static std::uint8_t *stack_window_end(r12l1_core *core, const tlb_entry *entries, const vaddress addr,
++        const bool write) {
++        std::uint32_t value = 0;
++        if (!core->read_32bit(addr & ~3u, &value)) {
++            return nullptr;
++        }
++
++        const tlb_entry &entry = entries[(addr >> 12) & TLB_ENTRY_MASK];
++        const vaddress page = addr & ~0xFFFu;
++
++        if ((write ? entry.write_addr : entry.read_addr) != page) {
++            return nullptr;
++        }
++
++        return reinterpret_cast<std::uint8_t *>(entry.host_offset + static_cast<std::uintptr_t>(addr));
++    }
++
++    std::uint64_t dashixiong_block::resolve_stack_window(const vaddress low, const std::uint32_t size, const bool write,
++        const vaddress run_addr, const vaddress run_end) {
++        const bool forced_failure = stack_test_period_ && ((++stack_test_count_ % stack_test_period_) == 0);
++
++        if (!forced_failure) {
++            const tlb_entry *entries = reinterpret_cast<const tlb_entry *>(tlb_entries());
++            const vaddress high = low + size - 1;
++
++            std::uint8_t *host_low = stack_window_end(parent_, entries, low, write);
++            std::uint8_t *host_high = nullptr;
++
++            if (host_low) {
++                host_high = ((high >> 12) == (low >> 12)) ? host_low + (size - 1)
++                                                          : stack_window_end(parent_, entries, high, write);
++            }
++
++            if (host_low && host_high && (host_high - host_low == static_cast<std::ptrdiff_t>(size - 1))) {
++                return (1ULL << 32) | static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(host_low) - low);
++            }
++        }
++
++        failed_stack_runs_[run_addr] = run_end;
++        stack_flushes_.push_back(run_addr);
++        return 0;
++    }
++
++    bool dashixiong_block::stack_run_allowed(const vaddress run_addr) const {
++        if (!stack_runs_enabled_) {
++            return false;
++        }
++
++        // Not inside a run that failed
++        auto failed = failed_stack_runs_.upper_bound(run_addr);
++        if (failed != failed_stack_runs_.begin()) {
++            --failed;
++            if (run_addr < failed->second) {
++                return false;
++            }
++        }
++
++        return true;
++    }
++
+     bool dashixiong_block::is_arm_memory_access(const vaddress addr) {
+         std::uint32_t inst = 0;
+         if (!parent_->read_code(addr, &inst)) {
+diff --git a/src/emu/cpu/src/12l1r/visit_session.cpp b/src/emu/cpu/src/12l1r/visit_session.cpp
+index 0996ab49c..aa09f2025 100644
+--- a/src/emu/cpu/src/12l1r/visit_session.cpp
++++ b/src/emu/cpu/src/12l1r/visit_session.cpp
+@@ -25,6 +25,8 @@
+ 
+ #include <common/bytes.h>
+ 
++#include <algorithm>
++
+ namespace eka2l1::arm::r12l1 {
+     static void dashixiong_raise_exception_router(dashixiong_block *self, const exception_type exc,
+         const std::uint32_t data) {
+@@ -99,6 +101,13 @@ namespace eka2l1::arm::r12l1 {
+         return self->write_ex_qword(addr, val);
+     }
+ 
++    // packed: the window's size (bits 0-12), whether it is written (bit 13), the run's length in words (bits 14-23)
++    static std::uint64_t dashixiong_resolve_stack_window_router(dashixiong_block *self, const vaddress low,
++        const std::uint32_t packed, const vaddress run_addr) {
++        return self->resolve_stack_window(low, packed & 0x1FFF, (packed & (1 << 13)) != 0, run_addr,
++            run_addr + 4 * (packed >> 14));
++    }
++
+     visit_session::visit_session(dashixiong_block *bro, translated_block *crr)
+         : flag_(common::CC_NV)
+         , cond_modified_(false)
+@@ -227,6 +236,512 @@ namespace eka2l1::arm::r12l1 {
+         return offset_reg;
+     }
+ 
++    // Stack runs --------------------------------------------------------------------------------------------------------
++    //
++    // The compilers of the N-Gage's time kept locals on the stack: in Game A's 3D view 28% of the guest instructions run
++    // are loads and stores at [sp, #imm], most of them in runs of ten and more within a block. A run is a stretch of a
++    // block's ARM code in which SP changes only by amounts known when translating (ADD/SUB SP, SP, #imm, push and pop,
++    // writeback by an immediate), so each of its [sp, #imm] accesses is at a known offset from SP as it is at the run's
++    // start. Its first access translates the whole window the run touches once and leaves SP's host address in
++    // STACK_HOST_REG (emit_stack_run_prologue); each access is then a single host load or store from it, instead of a
++    // TLB lookup of its own (about 9 instructions).
++
++    static constexpr std::uint32_t STACK_RUN_SCAN_LIMIT = 256; // instructions one analysis looks at
++    static constexpr std::size_t STACK_RUN_MIN_ACCESSES = 2; // with one, the prologue costs what it saves
++    static constexpr std::int32_t STACK_RUN_MAX_SP_CHANGE = 0x10000;
++
++    namespace {
++        enum class stack_step {
++            stop, // ends the run before it: SP changed by an unknown amount, a branch, or not understood
++            go_on, // no stack access of the run's, SP changed by sp_change if at all
++            access // an [sp, #imm] load or store
++        };
++
++        struct stack_step_info {
++            stack_step kind = stack_step::stop;
++            std::int32_t offset = 0; // the access's offset from SP before the instruction
++            std::int32_t size = 0;
++            bool store = false;
++            std::int32_t sp_change = 0; // SP after the instruction, less SP before
++        };
++
++        // What an ARM instruction (not of the unconditional space) is to a stack run. Conservative: anything that
++        // could write SP otherwise than by a known amount, or write PC, stops the run.
++        stack_step_info classify_for_stack_run(const std::uint32_t inst) {
++            stack_step_info info;
++
++            const std::uint32_t op = (inst >> 25) & 0b111;
++            const std::uint32_t rn = (inst >> 16) & 0xF;
++            const std::uint32_t rd = (inst >> 12) & 0xF;
++            const bool p = (inst & (1 << 24)) != 0;
++            const bool u = (inst & (1 << 23)) != 0;
++            const bool w = (inst & (1 << 21)) != 0;
++            const bool l = (inst & (1 << 20)) != 0;
++
++            switch (op) {
++            case 0b010:
++            case 0b011: {
++                // LDR, STR, LDRB, STRB (bit 4 with a register offset is the media instructions; P clear and W set the
++                // T forms)
++                if (((op == 0b011) && (inst & (1 << 4))) || (!p && w)) {
++                    return info;
++                }
++
++                const bool writeback = !p || w;
++                if ((rd == 15) || (l && (rd == 13)) || (writeback && (rn == rd))) {
++                    return info;
++                }
++
++                if (rn != 13) {
++                    info.kind = stack_step::go_on;
++                    return info;
++                }
++
++                if (op == 0b011) {
++                    // SP plus a register: not one of the run's; SP changed by it ends the run
++                    info.kind = writeback ? stack_step::stop : stack_step::go_on;
++                    return info;
++                }
++
++                const std::int32_t magnitude = static_cast<std::int32_t>(inst & 0xFFF);
++                const std::int32_t imm = u ? magnitude : -magnitude;
++
++                info.kind = stack_step::access;
++                info.offset = p ? imm : 0;
++                info.size = (inst & (1 << 22)) ? 1 : 4;
++                info.store = !l;
++                info.sp_change = writeback ? imm : 0;
++                return info;
++            }
++
++            case 0b000:
++                if (((inst & 0x90) == 0x90) && ((inst & 0x60) != 0)) {
++                    // LDRH, STRH, LDRSB, LDRSH, LDRD (L clear, SH 10), STRD (L clear, SH 11)
++                    if (!p && w) {
++                        return info;
++                    }
++
++                    const std::uint32_t sh = (inst >> 5) & 0b11;
++                    const bool dual = !l && ((sh & 0b10) != 0);
++                    const bool load = l || (dual && (sh == 0b10));
++                    const bool writeback = !p || w;
++
++                    if (dual && ((rd & 1) || (rd == 14))) {
++                        return info;
++                    }
++
++                    const std::uint32_t rd_last = dual ? (rd + 1) : rd;
++                    if ((rd == 15) || (rd_last == 15) || (load && ((rd == 13) || (rd_last == 13)))
++                        || (writeback && ((rn == rd) || (rn == rd_last)))) {
++                        return info;
++                    }
++
++                    if (rn != 13) {
++                        info.kind = stack_step::go_on;
++                        return info;
++                    }
++
++                    if (!(inst & (1 << 22))) {
++                        info.kind = writeback ? stack_step::stop : stack_step::go_on;
++                        return info;
++                    }
++
++                    const std::int32_t magnitude = static_cast<std::int32_t>(((inst >> 4) & 0xF0) | (inst & 0xF));
++                    const std::int32_t imm = u ? magnitude : -magnitude;
++
++                    info.kind = stack_step::access;
++                    info.offset = p ? imm : 0;
++                    info.size = dual ? 8 : ((l && (sh == 0b10)) ? 1 : 2);
++                    info.store = !load;
++                    info.sp_change = writeback ? imm : 0;
++                    return info;
++                }
++
++                if ((inst & 0x0F0000F0) == 0x00000090) {
++                    // MUL, MLA and the long multiplies, which write RdLo too
++                    const std::uint32_t rd_hi = rn;
++                    const bool long_form = (inst & (1 << 23)) != 0;
++
++                    if ((rd_hi == 13) || (rd_hi == 15) || (long_form && ((rd == 13) || (rd == 15)))) {
++                        return info;
++                    }
++
++                    info.kind = stack_step::go_on;
++                    return info;
++                }
++
++                if ((inst & 0x90) == 0x90) {
++                    // SWP, the exclusives and the rest of that space
++                    return info;
++                }
++
++                // The data processing instructions with a register operand
++                [[fallthrough]];
++
++            case 0b001: {
++                const std::uint32_t opcode = (inst >> 21) & 0xF;
++                const bool s = (inst & (1 << 20)) != 0;
++
++                if ((opcode >> 2) == 0b10) {
++                    // TST, TEQ, CMP, CMN; without S, the miscellaneous instructions (MRS, MSR, BX, CLZ...)
++                    info.kind = s ? stack_step::go_on : stack_step::stop;
++                    return info;
++                }
++
++                if (rd == 15) {
++                    return info;
++                }
++
++                if (rd != 13) {
++                    info.kind = stack_step::go_on;
++                    return info;
++                }
++
++                // SP written: a known change only from ADD or SUB SP, SP, #imm without S
++                if ((op == 0b001) && !s && (rn == 13) && ((opcode == 0b0100) || (opcode == 0b0010))) {
++                    const std::uint32_t rotation = ((inst >> 8) & 0xF) * 2;
++                    const std::uint32_t imm8 = inst & 0xFF;
++                    const std::uint32_t value = (imm8 >> rotation) | (imm8 << ((32 - rotation) & 31));
++
++                    if (value <= static_cast<std::uint32_t>(STACK_RUN_MAX_SP_CHANGE)) {
++                        info.kind = stack_step::go_on;
++                        info.sp_change = (opcode == 0b0100) ? static_cast<std::int32_t>(value) : -static_cast<std::int32_t>(value);
++                    }
++                }
++
++                return info;
++            }
++
++            case 0b100: {
++                // LDM, STM: a load of PC (a return) or of SP stops, as do the ^ forms
++                const std::uint32_t list = inst & 0xFFFF;
++
++                if ((inst & (1 << 22)) || (list == 0) || (l && (list & ((1 << 15) | (1 << 13))))
++                    || ((rn == 13) && w && (list & (1 << 13)))) {
++                    return info;
++                }
++
++                info.kind = stack_step::go_on;
++
++                if ((rn == 13) && w) {
++                    const std::int32_t bytes = 4 * __builtin_popcount(list);
++                    info.sp_change = u ? bytes : -bytes;
++                }
++
++                return info;
++            }
++
++            default:
++                // Branches, coprocessor instructions, SVC
++                return info;
++            }
++        }
++    }
++
++    // The run from start (an [sp, #imm] access being translated): its accesses, up to the first instruction that
++    // stops it, has another condition, or the scan's limit. True if worth a prologue.
++    bool visit_session::analyse_stack_run(const vaddress start, stack_run &run) {
++        run = stack_run();
++        run.start_ = start;
++        run.end_ = start + 4;
++
++        std::uint32_t inst = 0;
++        if (!big_block_->stack_run_allowed(start) || !big_block_->read_code_word(start, inst) || ((inst >> 28) == 0xF)) {
++            return false;
++        }
++
++        const std::uint32_t cond = inst >> 28;
++        std::int32_t sp_delta = 0; // SP now, less SP at the run's start
++        vaddress addr = start;
++
++        for (std::uint32_t i = 0; i < STACK_RUN_SCAN_LIMIT; i++, addr += 4) {
++            if ((i != 0) && (!big_block_->read_code_word(addr, inst) || ((inst >> 28) != cond))) {
++                break;
++            }
++
++            const stack_step_info step = classify_for_stack_run(inst);
++            if ((step.kind == stack_step::stop) || ((i == 0) && (step.kind != stack_step::access))) {
++                break;
++            }
++
++            if (step.kind == stack_step::access) {
++                const std::int32_t offset = sp_delta + step.offset;
++
++                if (run.accesses_.empty()) {
++                    run.low_ = offset;
++                    run.high_ = offset + step.size;
++                } else {
++                    run.low_ = std::min(run.low_, offset);
++                    run.high_ = std::max(run.high_, offset + step.size);
++                }
++
++                run.any_store_ = run.any_store_ || step.store;
++                run.accesses_.push_back({ addr, offset });
++            }
++
++            sp_delta += step.sp_change;
++
++            if ((sp_delta > STACK_RUN_MAX_SP_CHANGE) || (sp_delta < -STACK_RUN_MAX_SP_CHANGE)) {
++                addr += 4;
++                break;
++            }
++        }
++
++        run.end_ = std::max(addr, start + 4);
++
++        const std::int32_t size = run.high_ - run.low_;
++        return (run.accesses_.size() >= STACK_RUN_MIN_ACCESSES) && (size > 0)
++            && (size <= static_cast<std::int32_t>(CPAGE_SIZE));
++    }
++
++    bool visit_session::in_stack_run(const vaddress addr) const {
++        if (!stack_run_active_ || (addr < stack_run_.start_) || (addr >= stack_run_.end_)) {
++            return false;
++        }
++
++        for (const stack_run_access &access : stack_run_.accesses_) {
++            if (access.addr_ == addr) {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    // Whether the [sp, #imm] access at addr is one of a run's, starting one there if it can; its offset from SP as at
++    // the run's start
++    bool visit_session::stack_run_member(const vaddress addr, std::int32_t &offset) {
++        if (!stack_run_active_ || (addr < stack_run_.start_) || (addr >= stack_run_.end_)) {
++            if (addr < stack_scan_end_) {
++                return false;
++            }
++
++            stack_run_active_ = false;
++
++            const bool worth_it = analyse_stack_run(addr, stack_run_);
++            stack_scan_end_ = stack_run_.end_;
++
++            if (!worth_it) {
++                return false;
++            }
++
++            emit_stack_run_prologue();
++            stack_run_active_ = true;
++        }
++
++        for (const stack_run_access &access : stack_run_.accesses_) {
++            if (access.addr_ == addr) {
++                offset = access.offset_;
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    // At the run's first access: SP's host address into STACK_HOST_REG. The window's low end is looked up in the TLB
++    // and the window checked to lie in its page (12 instructions, the flags saved and put back). A miss, or a window
++    // across a page boundary, goes out of line to resolve_stack_window, which also takes windows over two pages when
++    // they are contiguous on the host (a stack's pages are: a chunk is one host reservation). Should that fail too
++    // (pages missing or apart), the block is left before the run, the guest's state as it was there: no run starts in
++    // the failed run's stretch of code from then on, and the blocks holding it are translated again at the next
++    // dispatch, so the way out is taken once per run, not each time the code runs.
++    void visit_session::emit_stack_run_prologue() {
++        if (cpsr_ever_updated_) {
++            emit_cpsr_update_nzcvq();
++        }
++
++        const common::armgen::arm_reg sp_mapped = reg_supplier_.map(common::armgen::R13, 0);
++        reg_supplier_.spill_lock(common::armgen::R13);
++
++        const common::armgen::arm_reg low = reg_supplier_.scratch();
++        if (stack_run_.low_ >= 0) {
++            big_block_->ADDI2R(low, sp_mapped, static_cast<std::uint32_t>(stack_run_.low_), ALWAYS_SCRATCH1);
++        } else {
++            big_block_->SUBI2R(low, sp_mapped, static_cast<std::uint32_t>(-stack_run_.low_), ALWAYS_SCRATCH1);
++        }
++
++        const std::uint32_t size = static_cast<std::uint32_t>(stack_run_.high_ - stack_run_.low_);
++        const bool test = big_block_->stack_test_mode();
++
++        common::armgen::fixup_branch to_resolve;
++        common::armgen::fixup_branch to_resolve_across;
++        common::armgen::arm_reg offset_reg = common::armgen::INVALID_REG;
++
++        if (!test) {
++            offset_reg = emit_address_offset_lookup(low, !stack_run_.any_store_);
++            to_resolve = big_block_->B_CC(common::CC_NEQ);
++
++            big_block_->UBFX(ALWAYS_SCRATCH2, low, 0, CPAGE_BITS);
++            big_block_->CMPI2R(ALWAYS_SCRATCH2, CPAGE_SIZE - size, ALWAYS_SCRATCH1);
++            to_resolve_across = big_block_->B_CC(common::CC_HI);
++
++            big_block_->ADD(STACK_HOST_REG, sp_mapped, offset_reg);
++        } else {
++            to_resolve = big_block_->B();
++        }
++
++        const std::uint8_t *resolved = big_block_->get_code_pointer();
++
++        // For the way out: the register cache as it is here (the scratch registers above are marked as such, so a
++        // flush from it stores only the guest's registers), the float registers, the FPSCR, the cycles so far.
++        reg_cache cache_at_run = reg_supplier_;
++        float_marker floats_at_run = float_marker_;
++        const bool fpscr_dirty = fpscr_ever_updated_;
++        const std::uint32_t cycles = crr_block_->inst_count_ - last_inst_count_;
++        const vaddress run_addr = stack_run_.start_;
++        const std::uint32_t packed = size | (stack_run_.any_store_ ? (1 << 13) : 0)
++            | (((stack_run_.end_ - stack_run_.start_) >> 2) << 14);
++
++        far_code_.push_back([this, to_resolve, to_resolve_across, test, resolved, low, sp_mapped, packed, run_addr,
++                                cache_at_run, floats_at_run, fpscr_dirty, cycles]() mutable {
++            big_block_->set_jump_target(to_resolve);
++            if (!test) {
++                big_block_->set_jump_target(to_resolve_across);
++            }
++
++            big_block_->PUSH(4, common::armgen::R1, common::armgen::R2, common::armgen::R3, common::armgen::R12);
++
++            if (low != common::armgen::R1) {
++                big_block_->MOV(common::armgen::R1, low);
++            }
++
++            big_block_->MOVI2R(common::armgen::R2, packed);
++            big_block_->MOVI2R(common::armgen::R3, run_addr);
++            big_block_->MOVI2R(common::armgen::R0, reinterpret_cast<std::uint32_t>(big_block_));
++            big_block_->quick_call_function(ALWAYS_SCRATCH2, dashixiong_resolve_stack_window_router);
++
++            // R0 the offset, R1 whether it is valid
++            big_block_->MOV(ALWAYS_SCRATCH2, common::armgen::R1);
++            big_block_->POP(4, common::armgen::R1, common::armgen::R2, common::armgen::R3, common::armgen::R12);
++            big_block_->CMP(ALWAYS_SCRATCH2, 0);
++
++            const common::armgen::fixup_branch failed = big_block_->B_CC(common::CC_EQ);
++            big_block_->ADD(STACK_HOST_REG, sp_mapped, common::armgen::R0);
++            big_block_->B(resolved);
++
++            // The way out, before the run's first instruction
++            big_block_->set_jump_target(failed);
++            cache_at_run.flush_all();
++            floats_at_run.sync_state();
++
++            big_block_->emit_cpsr_save();
++            if (fpscr_dirty) {
++                big_block_->emit_fpscr_save();
++            }
++
++            big_block_->emit_cycles_count_add(cycles);
++            big_block_->emit_pc_flush(run_addr);
++            big_block_->emit_return_to_dispatch(crr_block_, false);
++        });
++
++        // The flags back, whatever comes next: the run's accesses leave them alone
++        emit_cpsr_restore_nzcvq();
++
++        reg_supplier_.release_spill_lock(common::armgen::R13);
++        if (offset_reg != common::armgen::INVALID_REG) {
++            reg_supplier_.done_scratching_this(offset_reg);
++        }
++
++        reg_supplier_.done_scratching_this(low);
++    }
++
++    // One access of the run: a single load or store from STACK_HOST_REG, and SP's writeback if any
++    bool visit_session::emit_stack_access(common::armgen::arm_reg target, common::armgen::arm_reg target_2,
++        const std::int32_t offset, const std::uint8_t bit_count, const bool is_signed, const bool read, const bool add,
++        const bool writeback, const std::uint32_t imm) {
++        const common::armgen::arm_reg target_mapped = reg_supplier_.map(target, read ? ALLOCATE_FLAG_DIRTY : 0);
++        common::armgen::arm_reg target_mapped_2 = common::armgen::INVALID_REG;
++
++        if (bit_count == 64) {
++            reg_supplier_.spill_lock(target);
++            target_mapped_2 = reg_supplier_.map(target_2, read ? ALLOCATE_FLAG_DIRTY : 0);
++            reg_supplier_.release_spill_lock(target);
++        }
++
++        // The offset in the instruction when it fits (12 bits for words and bytes, 8 for halfwords and signed bytes),
++        // otherwise the address in a scratch register
++        const bool narrow = (bit_count == 16) || ((bit_count == 8) && is_signed);
++        const std::int32_t limit = narrow ? 255 : ((bit_count == 64) ? 4091 : 4095);
++
++        common::armgen::arm_reg base = STACK_HOST_REG;
++        std::int32_t disp = offset;
++
++        if ((disp > limit) || (disp < -limit)) {
++            big_block_->MOVI2R(ALWAYS_SCRATCH1, static_cast<std::uint32_t>(disp));
++            big_block_->ADD(ALWAYS_SCRATCH1, STACK_HOST_REG, ALWAYS_SCRATCH1);
++            base = ALWAYS_SCRATCH1;
++            disp = 0;
++        }
++
++        const common::armgen::operand2 at(static_cast<std::uint32_t>(disp));
++
++        if (read) {
++            switch (bit_count) {
++            case 8:
++                if (is_signed)
++                    big_block_->LDRSB(target_mapped, base, at);
++                else
++                    big_block_->LDRB(target_mapped, base, at);
++                break;
++
++            case 16:
++                if (is_signed)
++                    big_block_->LDRSH(target_mapped, base, at);
++                else
++                    big_block_->LDRH(target_mapped, base, at);
++                break;
++
++            case 32:
++                big_block_->LDR(target_mapped, base, at);
++                break;
++
++            case 64:
++                big_block_->LDR(target_mapped, base, at);
++                big_block_->LDR(target_mapped_2, base, common::armgen::operand2(static_cast<std::uint32_t>(disp + 4)));
++                break;
++
++            default:
++                assert(false);
++                break;
++            }
++        } else {
++            switch (bit_count) {
++            case 8:
++                big_block_->STRB(target_mapped, base, at);
++                break;
++
++            case 16:
++                big_block_->STRH(target_mapped, base, at);
++                break;
++
++            case 32:
++                big_block_->STR(target_mapped, base, at);
++                break;
++
++            case 64:
++                big_block_->STR(target_mapped, base, at);
++                big_block_->STR(target_mapped_2, base, common::armgen::operand2(static_cast<std::uint32_t>(disp + 4)));
++                break;
++
++            default:
++                assert(false);
++                break;
++            }
++        }
++
++        if (writeback && (imm != 0)) {
++            const common::armgen::arm_reg sp_mapped = reg_supplier_.map(common::armgen::R13, ALLOCATE_FLAG_DIRTY);
++
++            if (add)
++                big_block_->ADDI2R(sp_mapped, sp_mapped, imm, ALWAYS_SCRATCH1);
++            else
++                big_block_->SUBI2R(sp_mapped, sp_mapped, imm, ALWAYS_SCRATCH1);
++        }
++
++        return true;
++    }
++
+     static constexpr std::uint32_t NZCVQ_FLAG_MASK = 0b11111 << 27;
+ 
+     void visit_session::emit_fpscr_save() {
+@@ -625,6 +1140,17 @@ namespace eka2l1::arm::r12l1 {
+     bool visit_session::emit_memory_access(common::armgen::arm_reg target, common::armgen::arm_reg base,
+         common::armgen::operand2 op2, const std::uint8_t bit_count, bool is_signed, bool add,
+         bool pre_index, bool writeback, bool read, common::armgen::arm_reg target_2, const bool is_target_host_reg) {
++        // An access of a stack run (above): one load or store from SP's host address, the flags untouched
++        if ((base == common::armgen::R13) && !crr_block_->thumb_ && !is_target_host_reg
++            && (op2.get_type() == common::armgen::TYPE_IMM) && (target != common::armgen::R15)) {
++            std::int32_t stack_offset = 0;
++
++            if (stack_run_member(crr_block_->current_address(), stack_offset)) {
++                return emit_stack_access(target, target_2, stack_offset, bit_count, is_signed, read, add,
++                    writeback || !pre_index, op2.Imm12());
++            }
++        }
++
+         // As in emit_memory_access_chain: saved for the lookup's compares, unless CPSR_REG holds them already.
+         if (cpsr_ever_updated_)
+             emit_cpsr_update_nzcvq();
+@@ -958,9 +1484,11 @@ namespace eka2l1::arm::r12l1 {
+         // The lookup's compare overwrote the host flags, which hold the guest's: they are put back from CPSR_REG.
+         // Unless the next instruction is a load or store too (in ARM code): it doesn't read them, only overwrites them
+         // again, and nothing emitted before it reads them; and should the block end before it, the next block starts
+-        // by restoring them from CPSR_REG.
+-        const bool next_overwrites_flags = !crr_block_->thumb_
+-            && big_block_->is_arm_memory_access(crr_block_->current_address() + 4);
++        // by restoring them from CPSR_REG. Not an access of the stack run being translated, though: those leave the
++        // flags alone (a run's prologue, which overwrites them too, puts them back itself).
++        const vaddress next_address = crr_block_->current_address() + 4;
++        const bool next_overwrites_flags = !crr_block_->thumb_ && big_block_->is_arm_memory_access(next_address)
++            && !in_stack_run(next_address);
+ 
+         if (!next_overwrites_flags) {
+             emit_cpsr_restore_nzcvq();

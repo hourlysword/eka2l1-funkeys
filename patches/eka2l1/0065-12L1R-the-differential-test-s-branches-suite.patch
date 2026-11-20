@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Sun, 15 Nov 2026 23:12:15 -0500
+Subject: [PATCH] 12L1R: the differential test's branches suite
+
+Programs of forward branches only, ARM or Thumb: conditional ones over a few
+instructions or further, unconditional ones, calls of a function placed after
+the program's end, compares among them so that the branches go both ways, and
+data words after an unconditional branch, which jumps over them. Each program
+ends at its last instruction (b .), as every branch goes forward and a call
+comes back to the instruction after it.
+
+The ground for blocks that go on past a branch: the stretches made of short
+skips, the ways out of a block taken in its middle, and jumps followed within a
+block.
+---
+ .../cpu/src/12l1r/tests/r12l1_difftest.cpp    | 157 +++++++++++++++++-
+ 1 file changed, 156 insertions(+), 1 deletion(-)
+
+diff --git a/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp b/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
+index 3150e3181..a5d7f282a 100755
+--- a/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
++++ b/src/emu/cpu/src/12l1r/tests/r12l1_difftest.cpp
+@@ -36,6 +36,7 @@
+ 
+ #include <common/log.h>
+ 
++#include <algorithm>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -749,6 +750,158 @@ namespace {
+         return p;
+     }
+ 
++
++    // Forward branches, ARM or Thumb: conditional ones over a few instructions or further, unconditional ones, calls
++    // of a function placed after the program's end, compares among them so that the branches go both ways, and data
++    // words after an unconditional branch, which jumps over them. Every branch goes forward (a call comes back to the
++    // instruction after it), so each program ends at its last instruction, b . . 12L1R goes on past a conditional
++    // branch's way not taken, makes the instructions a short one skips a conditional stretch, and follows a short
++    // unconditional one within the block: the branches here land everywhere in and around those stretches.
++    program gen_branch_program(rng &r) {
++        program p;
++        p.thumb = r.flip();
++        p.kind = p.thumb ? "thumb-branch" : "arm-branch";
++        reserved_mask = 0;
++        cond_percent = p.thumb ? 0 : r.range(25);
++        set_common_init(p, r);
++
++        enum slot_kind { PLAIN, COMPARE, BCOND, BRANCH, CALL, DATA, END };
++        struct slot {
++            slot_kind kind;
++            std::uint32_t inst = 0;
++            std::uint32_t cond = 0xE;
++            std::uint32_t target = 0; // a slot's index; for a call, the function's
++            std::uint32_t at = 0;     // byte offset in the code
++        };
++
++        const bool calls = r.range(3) == 0;
++        std::vector<slot> s;
++        const std::uint32_t n = 4 + r.range(36);
++        while (s.size() < n) {
++            const std::uint32_t pick = r.range(100);
++            slot one;
++            if (pick < 45) {
++                one.kind = PLAIN;
++            } else if (pick < 60) {
++                one.kind = COMPARE;
++            } else if (pick < 82) {
++                one.kind = BCOND;
++                one.cond = r.range(14);
++            } else if (pick < 94 || !calls) {
++                one.kind = BRANCH;
++            } else {
++                one.kind = CALL;
++            }
++            s.push_back(one);
++            if ((one.kind == BRANCH) && (r.range(3) == 0)) {
++                slot data;
++                data.kind = DATA;
++                s.push_back(data);
++            }
++        }
++        slot end;
++        end.kind = END;
++        s.push_back(end);
++
++        // Targets: a slot ahead, mostly near (the stretches 12L1R makes of short skips), never a data word
++        const std::uint32_t last = static_cast<std::uint32_t>(s.size() - 1);
++        for (std::uint32_t i = 0; i < last; i++) {
++            if ((s[i].kind != BCOND) && (s[i].kind != BRANCH)) continue;
++            const std::uint32_t reach = (r.range(4) == 0) ? 40 : 1 + r.range(8);
++            std::uint32_t t = i + 1 + r.range(reach);
++            if ((s[i].kind == BRANCH) && (s[i + 1].kind == DATA)) t = std::max(t, i + 2);
++            if (t > last) t = last;
++            while (s[t].kind == DATA) t++;
++            s[i].target = t;
++        }
++
++        // The instructions, and the offsets (a Thumb call takes 4 bytes)
++        std::uint32_t offset = 0;
++        for (auto &one : s) {
++            one.at = offset;
++            switch (one.kind) {
++            case PLAIN:
++                one.inst = p.thumb ? gen_thumb_inst(r) : gen_arm_inst(r);
++                break;
++            case COMPARE:
++                if (p.thumb) {
++                    one.inst = r.flip() ? (0x2800u | (t_anyreg(r) << 8) | r.range(256))
++                                        : (0x4280u | (t_anyreg(r) << 3) | t_anyreg(r));
++                } else {
++                    one.inst = gen_arm_full_compare(r);
++                }
++                break;
++            case DATA:
++                one.inst = r.u32();
++                break;
++            default:
++                break;
++            }
++            offset += (p.thumb && (one.kind != CALL)) ? 2 : 4;
++        }
++
++        // The function the calls go to, after the program's end: instructions that leave LR alone, then bx lr
++        const std::uint32_t func_at = offset;
++        std::uint32_t func_count = 0;
++        std::vector<std::uint32_t> func;
++        if (calls) {
++            reserved_mask = 1u << 14;
++            for (std::uint32_t i = 1 + r.range(4); i > 0; i--, func_count++) {
++                func.push_back(p.thumb ? gen_thumb_inst(r) : gen_arm_inst(r));
++            }
++            reserved_mask = 0;
++            func.push_back(p.thumb ? 0x4770u : 0xE12FFF1Eu); // bx lr
++        }
++
++        std::uint32_t call_count = 0;
++        for (const auto &one : s) {
++            const std::uint32_t from = p.addr + one.at;
++            const std::uint32_t to = p.addr + ((one.kind == CALL) ? func_at : s[one.target].at);
++            switch (one.kind) {
++            case BCOND:
++                if (p.thumb) {
++                    push16(p.code, static_cast<std::uint16_t>(0xD000u | (one.cond << 8) | (((to - from - 4) >> 1) & 0xFFu)));
++                } else {
++                    push32(p.code, arm_branch(one.cond, from, to));
++                }
++                break;
++            case BRANCH:
++                if (p.thumb) {
++                    push16(p.code, static_cast<std::uint16_t>(0xE000u | (((to - from - 4) >> 1) & 0x7FFu)));
++                } else {
++                    push32(p.code, arm_branch(0xE, from, to));
++                }
++                break;
++            case CALL:
++                call_count++;
++                if (p.thumb) {
++                    const std::uint32_t off = to - (from + 4);
++                    push16(p.code, static_cast<std::uint16_t>(0xF000u | ((off >> 12) & 0x7FFu)));
++                    push16(p.code, static_cast<std::uint16_t>(0xF800u | ((off >> 1) & 0x7FFu)));
++                } else {
++                    push32(p.code, 0xEB000000u | ((static_cast<std::uint32_t>(static_cast<std::int32_t>(to - from - 8) / 4))
++                        & 0xFFFFFFu));
++                }
++                break;
++            case END:
++                if (p.thumb) push16(p.code, 0xE7FEu);
++                else push32(p.code, ARM_B_SELF);
++                break;
++            default:
++                if (p.thumb) push16(p.code, static_cast<std::uint16_t>(one.inst));
++                else push32(p.code, one.inst);
++                break;
++            }
++        }
++        for (const std::uint32_t inst : func) {
++            if (p.thumb) push16(p.code, static_cast<std::uint16_t>(inst));
++            else push32(p.code, inst);
++        }
++
++        p.budget = (static_cast<std::uint32_t>(s.size()) + call_count * (func_count + 2)) * 4 + 64;
++        return p;
++    }
++
+     // -------------------------------------------------------------------------------------------------------------
+ 
+     void report(const program &p, std::uint32_t seed, const full_state &sd, const full_state &sr,
+@@ -856,6 +1009,8 @@ namespace {
+                 p = gen_arm_loop_program(r);
+             } else if (n == "stubs") {
+                 p = gen_stub_program(r);
++            } else if (n == "branches") {
++                p = gen_branch_program(r);
+             } else {
+                 p = gen_arm_stack_program(r);
+             }
+@@ -893,7 +1048,7 @@ int main(int argc, char **argv) {
+     auto rc = make_r12l1_env();
+ 
+     std::uint32_t failures = 0;
+-    for (const char *name : { "mixed", "conditions", "loops", "stack", "stubs" }) {
++    for (const char *name : { "mixed", "conditions", "loops", "stack", "stubs", "branches" }) {
+         if (only.empty() || only == name) {
+             failures += suite(name, *dc, *rc, seed, count);
+         }

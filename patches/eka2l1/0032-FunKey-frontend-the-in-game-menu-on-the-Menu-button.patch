@@ -1,0 +1,2120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Wed, 28 Oct 2026 22:07:31 -0400
+Subject: [PATCH] FunKey frontend: the in-game menu on the Menu button
+
+The menu of FunKey-OS's emulators, as my other FunKey S projects have it
+(their menu and text code, followed for look, structure and code): one
+item at a time in a light rounded box over the game darkened, arrows above
+and below, Open Sans from /usr/games/menu_resources drawn with stb_truetype
+(a built-in 8x8 font without them), the next item sliding in 30 pixels a
+picture at 50 pictures a second. Items: VOLUME and BRIGHTNESS (FunKey-OS's
+own tools, kept for the next boot), ASPECT RATIO (original size, zoomed to
+the screen's height, stretched; saved in menu.cfg in the data directory,
+--picture overrides it), CONTROLS (a page with each button's N-Gage key) and
+EXIT GAME ("Are you sure ?", then "Exiting..." while the emulator stops).
+Up/Down move, Left/Right change, A chooses, B goes back, Menu closes. The
+speaker's amplifier is off while it is open.
+
+- The main loop steps the menu every 20 ms, so scripted keys drive it too
+  (menu pictures count as frames presented for them). A key router serves
+  the input thread and the scripted keys: Menu asks for the menu, keys go
+  to it while it is open, the game's held keys are let go when it opens,
+  and a release the game does not expect (a key pressed in the menu, held
+  when it closes) is not passed on.
+- The emulation pauses meanwhile: system::pause() ends the slice being run
+  and stops the timers and the guest's clock; the OS thread waits on a
+  condition variable instead of spinning on loop()'s early return; the stop
+  paths (quit, power-off) wake it.
+- display_output can hold the screen: the game's frames are kept aside
+  while held (the last one is shown when it lets go), the menu's RGB565
+  pictures are shown, and the screen can be read back (fbdev: the page on
+  the screen; capture: the last frame).
+- The phone's screen stays at its own size whatever the picture mode, and
+  only the copy to the swapchain scales: the native scale factor the GPU
+  frontends set would have the window server draw every bitmap into a
+  larger one, all scaled draws in the software driver.
+
+On the console: the menu over the main menu and over the 3D room, volume
+and brightness changed and put back, the CONTROLS page, EXIT GAME back to
+the launcher in under a second; 0.5% CPU while open (host build); the zoomed
+picture as fast as the original (main menu 11.0 and 10.2 frames a second).
+---
+ src/emu/funkey/CMakeLists.txt           |   5 +
+ src/emu/funkey/include/funkey/display.h |  48 +-
+ src/emu/funkey/include/funkey/menu.h    | 119 +++++
+ src/emu/funkey/include/funkey/state.h   |  21 +-
+ src/emu/funkey/include/funkey/text.h    |  61 +++
+ src/emu/funkey/src/display.cpp          | 170 ++++++-
+ src/emu/funkey/src/font8x8_basic.h      | 152 +++++++
+ src/emu/funkey/src/main.cpp             | 216 ++++++++-
+ src/emu/funkey/src/menu.cpp             | 578 ++++++++++++++++++++++++
+ src/emu/funkey/src/state.cpp            |  49 +-
+ src/emu/funkey/src/text.cpp             | 338 ++++++++++++++
+ 11 files changed, 1714 insertions(+), 43 deletions(-)
+ mode change 100755 => 100644 src/emu/funkey/CMakeLists.txt
+ mode change 100755 => 100644 src/emu/funkey/include/funkey/display.h
+ create mode 100644 src/emu/funkey/include/funkey/menu.h
+ mode change 100755 => 100644 src/emu/funkey/include/funkey/state.h
+ create mode 100644 src/emu/funkey/include/funkey/text.h
+ mode change 100755 => 100644 src/emu/funkey/src/display.cpp
+ create mode 100644 src/emu/funkey/src/font8x8_basic.h
+ mode change 100755 => 100644 src/emu/funkey/src/main.cpp
+ create mode 100644 src/emu/funkey/src/menu.cpp
+ mode change 100755 => 100644 src/emu/funkey/src/state.cpp
+ create mode 100644 src/emu/funkey/src/text.cpp
+
+diff --git a/src/emu/funkey/CMakeLists.txt b/src/emu/funkey/CMakeLists.txt
+old mode 100755
+new mode 100644
+index 37a0aff71..3f7cc76cd
+--- a/src/emu/funkey/CMakeLists.txt
++++ b/src/emu/funkey/CMakeLists.txt
+@@ -8,13 +8,18 @@ add_executable(eka2l1_funkey
+         include/funkey/display.h
+         include/funkey/fkos.h
+         include/funkey/input.h
++        include/funkey/menu.h
+         include/funkey/state.h
++        include/funkey/text.h
+         src/cpuclock.c
+         src/display.cpp
+         src/fkos.c
++        src/font8x8_basic.h
+         src/host_ui.cpp
+         src/input.cpp
++        src/menu.cpp
+         src/state.cpp
++        src/text.cpp
+         src/main.cpp)
+ 
+ target_include_directories(eka2l1_funkey PRIVATE include)
+diff --git a/src/emu/funkey/include/funkey/display.h b/src/emu/funkey/include/funkey/display.h
+old mode 100755
+new mode 100644
+index ca985a2d7..9593f621f
+--- a/src/emu/funkey/include/funkey/display.h
++++ b/src/emu/funkey/include/funkey/display.h
+@@ -29,9 +29,24 @@
+ 
+ namespace eka2l1::funkey {
+     /**
+-     * Where the software driver's frames go.
++     * Where the software driver's frames go, and the menu's pictures (menu.h).
++     *
++     * While the menu holds the screen, the game's frames are not shown: the last one that comes is kept, and shown
++     * when the menu lets go (a frame on its way when the menu opened is not lost).
+      */
+     class display_output {
++        std::mutex screen_lock_;
++        bool held_ = false;
++        std::vector<std::uint32_t> held_frame_;
++        int held_width_ = 0;
++        int held_height_ = 0;
++
++    protected:
++        // Called with the lock held.
++        virtual void write_frame(const std::uint32_t *rgba, const int width, const int height) = 0;
++        virtual void write_picture(const std::uint16_t *rgb565) = 0;
++        virtual bool read_screen(std::uint16_t *rgb565) = 0;
++
+     public:
+         virtual ~display_output() = default;
+ 
+@@ -39,7 +54,19 @@ namespace eka2l1::funkey {
+          * Show a frame. Called on the graphics thread with swapchain-size RGBA pixels (R first in memory), valid
+          * for the call only.
+          */
+-        virtual void present(const std::uint32_t *rgba, const int width, const int height) = 0;
++        void present(const std::uint32_t *rgba, const int width, const int height);
++
++        /**
++         * Hold the screen for the menu, or let it go. Holding waits for a frame being shown to be done.
++         */
++        void hold(const bool held);
++
++        /**
++         * What the screen shows, and a picture to show (also while held): width() x height() RGB565 pixels.
++         * read_picture() is false when there is nothing to read.
++         */
++        bool read_picture(std::uint16_t *rgb565);
++        void show_picture(const std::uint16_t *rgb565);
+ 
+         virtual int width() const = 0;
+         virtual int height() const = 0;
+@@ -69,6 +96,14 @@ namespace eka2l1::funkey {
+         int current_page_;
+         bool pan_every_frame_;
+ 
++        std::uint8_t *next_page(int &page);
++        void flip(const int page);
++
++    protected:
++        void write_frame(const std::uint32_t *rgba, const int width, const int height) override;
++        void write_picture(const std::uint16_t *rgb565) override;
++        bool read_screen(std::uint16_t *rgb565) override;
++
+     public:
+         explicit fbdev_output(const bool pan_every_frame);
+         ~fbdev_output() override;
+@@ -76,8 +111,6 @@ namespace eka2l1::funkey {
+         bool open(const std::string &device);
+         void close();
+ 
+-        void present(const std::uint32_t *rgba, const int width, const int height) override;
+-
+         int width() const override {
+             return width_;
+         }
+@@ -101,11 +134,14 @@ namespace eka2l1::funkey {
+         int height_;
+         std::atomic<std::uint64_t> frames_;
+ 
++    protected:
++        void write_frame(const std::uint32_t *rgba, const int width, const int height) override;
++        void write_picture(const std::uint16_t *rgb565) override;
++        bool read_screen(std::uint16_t *rgb565) override;
++
+     public:
+         explicit capture_output(const int width, const int height);
+ 
+-        void present(const std::uint32_t *rgba, const int width, const int height) override;
+-
+         int width() const override {
+             return width_;
+         }
+diff --git a/src/emu/funkey/include/funkey/menu.h b/src/emu/funkey/include/funkey/menu.h
+new file mode 100644
+index 000000000..9af595958
+--- /dev/null
++++ b/src/emu/funkey/include/funkey/menu.h
+@@ -0,0 +1,119 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <vector>
++
++namespace eka2l1::funkey {
++    class display_output;
++
++    // The menu's keys: bits (1 << key) of the sets menu::step() takes.
++    enum menu_key {
++        MENU_KEY_UP,
++        MENU_KEY_DOWN,
++        MENU_KEY_LEFT,
++        MENU_KEY_RIGHT,
++        MENU_KEY_A,
++        MENU_KEY_B,
++        MENU_KEY_MENU,
++        MENU_KEY_COUNT
++    };
++
++    enum class menu_result {
++        open, // still open
++        closed, // back to the game
++        exit // exit the game; the menu stays on the screen ("Exiting...") until the end
++    };
++
++    // The picture modes, numbered as the frontend's picture_mode (state.h): centred as it is, zoomed to the screen's
++    // height, stretched.
++    constexpr int MENU_PICTURE_MODES = 3;
++
++    /**
++     * The menu on the Menu key, in the style of FunKey-OS's own emulators' menus, as my other FunKey S projects
++     * have it (their menu's look and code are followed here): one item at a time in
++     * a light box over the dimmed game, arrows above and below it. Up and Down slide the next item in, Left and Right
++     * change the item's value, A does what it says (EXIT GAME asks "Are you sure ?" first: A again), B takes that
++     * question back or goes back a page, Menu closes the menu.
++     *
++     * Items: VOLUME and BRIGHTNESS (FunKey-OS's own, set as its emulators' menus set them, kept for the next boot),
++     * ASPECT RATIO (the picture mode: the frontend applies it when the menu closes), CONTROLS (a page: each FunKey
++     * button and the N-Gage key it is) and EXIT GAME. The sound's amplifier is off while the menu is open. The
++     * frontend pauses the emulation meanwhile and steps the menu 50 times a second.
++     */
++    class menu {
++    public:
++        // Open over the picture on the screen, with the picture mode now (0 to MENU_PICTURE_MODES - 1); keys held
++        // now (Menu itself) don't count as pressed. False if it cannot open (a screen that isn't 240x240).
++        bool open(display_output &display, const unsigned held, const int picture);
++
++        // One step, 20 ms after the last: the keys held now and those pressed since the last step (bits of
++        // menu_key; a press let go again before the step still counts). shown is set when a picture went to the
++        // screen.
++        menu_result step(const unsigned held, const unsigned pressed, bool &shown);
++
++        // Back to the game: its picture on the screen again, the amplifier on.
++        void close();
++
++        bool is_open() const {
++            return display_ != nullptr;
++        }
++
++        // The picture mode chosen
++        int picture() const {
++            return picture_;
++        }
++
++    private:
++        void draw();
++        void draw_item(const int item, const int dy);
++        void draw_box(const int dy);
++        void draw_arrows();
++        void draw_bar(const int dy, const int percent);
++        void centered(int font, const int line, const int dy, const char *s);
++        void fill(const int x, const int y, const int w, const int h, const std::uint32_t rgb);
++        unsigned keys_pressed(const unsigned held, const unsigned pressed);
++        void change(const int dir);
++        int choose();
++        void open_page(const int page);
++        void go_back();
++
++        display_output *display_ = nullptr;
++        std::vector<std::uint16_t> game_; // the game's picture, put back at the end
++        std::vector<std::uint16_t> dim_; // the background: the game's picture darkened
++        std::vector<std::uint16_t> out_; // the picture shown
++
++        int page_ = 0; // the page shown
++        int item_ = 0; // the item shown
++        int page_item_[2] = { 0, 0 }; // each page's item shown last: it opens on it again
++        int prev_ = 0; // sliding from this item...
++        int slide_ = 0; // ...down the list (1) or up (-1), 0 when not
++        int offset_ = 0; // pixels slid so far
++        bool confirm_ = false; // "Are you sure ?"
++        bool busy_ = false; // "Exiting..."
++        int volume_ = -1, brightness_ = -1; // -1: unknown
++        int picture_ = 0;
++        unsigned held_ = 0; // the keys held at the last step
++        unsigned held_ticks_[MENU_KEY_COUNT] = {}; // for how many steps each key has been held
++        unsigned ticks_ = 0;
++    };
++}
+diff --git a/src/emu/funkey/include/funkey/state.h b/src/emu/funkey/include/funkey/state.h
+old mode 100755
+new mode 100644
+index 374507708..eb47cb032
+--- a/src/emu/funkey/include/funkey/state.h
++++ b/src/emu/funkey/include/funkey/state.h
+@@ -21,6 +21,7 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <condition_variable>
+ #include <cstdint>
+ #include <memory>
+ #include <mutex>
+@@ -90,7 +91,8 @@ namespace eka2l1::funkey {
+         std::uint64_t max_frames = 0;
+         int max_seconds = 0;
+         int stats_interval = 5;
+-        picture_mode picture = picture_mode::centered;
++        picture_mode picture = picture_mode::centered; ///< written while the emulation is paused (the menu) only
++        bool picture_given = false; ///< --picture: the menu's saved choice is not used
+         bool list_apps = false;
+         bool list_devices = false;
+         bool no_audio = false;
+@@ -141,6 +143,11 @@ namespace eka2l1::funkey {
+         std::thread os_thread;
+         std::thread graphics_thread;
+ 
++        // Paused for the menu: the OS thread waits on pause_cv.
++        std::atomic<bool> emulation_paused{ false };
++        std::mutex pause_lock;
++        std::condition_variable pause_cv;
++
+         explicit emulator();
+         ~emulator();
+ 
+@@ -159,11 +166,19 @@ namespace eka2l1::funkey {
+         void stop_threads();
+ 
+         /**
+-         * Wake the OS thread if it is asleep in the kernel's scheduler (every guest thread waiting), so that it goes
+-         * back round its loop and sees a quit.
++         * Wake the OS thread if it is asleep in the kernel's scheduler (every guest thread waiting) or paused, so
++         * that it goes back round its loop and sees a quit.
+          */
+         void wake_os_thread();
+ 
++        /**
++         * Pause the guest for the menu: the slice of guest code being run ends, the OS thread then waits, and the
++         * guest's clock stands still until resume_emulation(). Stopping (stop_threads, stop_for_poweroff) works
++         * while paused.
++         */
++        void pause_emulation();
++        void resume_emulation();
++
+         /**
+          * Stop the guest for a power-off: the OS thread ends (no guest code writes a file any more), the graphics
+          * driver is aborted; the system is left as it is (its teardown takes seconds). The game's files are stdio
+diff --git a/src/emu/funkey/include/funkey/text.h b/src/emu/funkey/include/funkey/text.h
+new file mode 100644
+index 000000000..27afa0354
+--- /dev/null
++++ b/src/emu/funkey/include/funkey/text.h
+@@ -0,0 +1,61 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include <cstdint>
++
++namespace eka2l1::funkey {
++    /**
++     * Text for the menu (menu.h), drawn into RGB565 pictures. From my other FunKey S projects.
++     *
++     * The fonts are FunKey-OS's own, the ones its emulators' menus use: Open Sans Bold and Regular in
++     * /usr/games/menu_resources, at the sizes those menus ask SDL_ttf for (22, 16 and 13 pixels to the em), drawn
++     * with stb_truetype. FUNKEY_MENU_FONTS names another directory with OpenSans-Bold.ttf and OpenSans-Regular.ttf
++     * (tests on a PC). Without them the text is drawn with a built-in 8x8 font, twice as large for titles, so the
++     * menu still works everywhere.
++     */
++    enum text_font {
++        FONT_TITLE, // Open Sans Bold, 22: an item's name
++        FONT_INFO, // Open Sans Bold, 16: its value
++        FONT_SMALL, // Open Sans Regular, 13
++        FONT_COUNT
++    };
++
++    // Load the fonts (once; later calls do nothing). 0 with FunKey-OS's fonts, -1 with the built-in one; the
++    // functions below work either way.
++    int text_open();
++
++    // Free what text_open() and the drawing took (the glyphs drawn so far).
++    void text_close();
++
++    // The height of a line of text (as SDL_ttf gives it: above and below the baseline, and the baseline's row) and
++    // the width of s, in pixels.
++    int text_height(const text_font font);
++    int text_width(const text_font font, const char *s);
++
++    // Draw s with its top left corner at x, y (its box as text_width() and text_height() give it) in the colour rgb
++    // (0xRRGGBB), over what px holds, clipped to the picture (w x h pixels, a row every stride pixels).
++    void text_draw(std::uint16_t *px, const int stride, const int w, const int h, const text_font font, int x,
++        const int y, const char *s, const std::uint32_t rgb);
++
++    // Mix an RGB565 pixel with the colour rgb (0xRRGGBB), alpha of 255 of it.
++    std::uint16_t text_blend(const std::uint16_t pixel, const std::uint32_t rgb, const int alpha);
++}
+diff --git a/src/emu/funkey/src/display.cpp b/src/emu/funkey/src/display.cpp
+old mode 100755
+new mode 100644
+index 89d021ecd..56082c606
+--- a/src/emu/funkey/src/display.cpp
++++ b/src/emu/funkey/src/display.cpp
+@@ -36,6 +36,45 @@
+ #include <stb/stb_image_write.h>
+ 
+ namespace eka2l1::funkey {
++    // Any display -------------------------------------------------------------------------------------------------------------
++
++    void display_output::present(const std::uint32_t *rgba, const int width, const int height) {
++        if (!rgba || (width <= 0) || (height <= 0)) {
++            return;
++        }
++
++        const std::lock_guard<std::mutex> guard(screen_lock_);
++        if (held_) {
++            held_frame_.assign(rgba, rgba + static_cast<std::size_t>(width) * height);
++            held_width_ = width;
++            held_height_ = height;
++            return;
++        }
++
++        write_frame(rgba, width, height);
++    }
++
++    void display_output::hold(const bool held) {
++        const std::lock_guard<std::mutex> guard(screen_lock_);
++        held_ = held;
++
++        if (!held && !held_frame_.empty()) {
++            write_frame(held_frame_.data(), held_width_, held_height_);
++            held_frame_.clear();
++            held_frame_.shrink_to_fit();
++        }
++    }
++
++    bool display_output::read_picture(std::uint16_t *rgb565) {
++        const std::lock_guard<std::mutex> guard(screen_lock_);
++        return read_screen(rgb565);
++    }
++
++    void display_output::show_picture(const std::uint16_t *rgb565) {
++        const std::lock_guard<std::mutex> guard(screen_lock_);
++        write_picture(rgb565);
++    }
++
+     // Framebuffer device ----------------------------------------------------------------------------------------------------
+ 
+     fbdev_output::fbdev_output(const bool pan_every_frame)
+@@ -140,13 +179,45 @@ namespace eka2l1::funkey {
+         }
+     }
+ 
+-    void fbdev_output::present(const std::uint32_t *rgba, const int width, const int height) {
++    // The page to draw into: the one not shown when there are two.
++    std::uint8_t *fbdev_output::next_page(int &page) {
++        page = (pages_ > 1) ? (current_page_ ^ 1) : 0;
++        return mapped_ + static_cast<std::size_t>(page) * static_cast<std::size_t>(height_) * stride_;
++    }
++
++    // Show the page drawn into.
++    void fbdev_output::flip(const int page) {
++        if ((pages_ == 1) && !pan_every_frame_) {
++            return;
++        }
++
++        fb_var_screeninfo var{};
++        if (ioctl(fd_, FBIOGET_VSCREENINFO, &var) != 0) {
++            return;
++        }
++
++        var.xoffset = 0;
++        var.yoffset = static_cast<std::uint32_t>(page * height_);
++        const int result = ioctl(fd_, FBIOPAN_DISPLAY, &var);
++
++        if (pages_ > 1) {
++            if (result == 0) {
++                current_page_ = page;
++            } else {
++                // No panning after all: draw into the first page from now on.
++                pages_ = 1;
++                current_page_ = 0;
++            }
++        }
++    }
++
++    void fbdev_output::write_frame(const std::uint32_t *rgba, const int width, const int height) {
+         if (!mapped_ || !rgba) {
+             return;
+         }
+ 
+-        const int page = (pages_ > 1) ? (current_page_ ^ 1) : 0;
+-        std::uint8_t *dest_base = mapped_ + static_cast<std::size_t>(page) * static_cast<std::size_t>(height_) * stride_;
++        int page = 0;
++        std::uint8_t *dest_base = next_page(page);
+ 
+         // The frame is expected at the screen's size (the frontend sets the swapchain to it); anything else is
+         // placed at the top left and cropped or left black.
+@@ -173,28 +244,60 @@ namespace eka2l1::funkey {
+             }
+         }
+ 
+-        if ((pages_ == 1) && !pan_every_frame_) {
++        flip(page);
++    }
++
++    void fbdev_output::write_picture(const std::uint16_t *rgb565) {
++        if (!mapped_ || !rgb565) {
+             return;
+         }
+ 
+-        fb_var_screeninfo var{};
+-        if (ioctl(fd_, FBIOGET_VSCREENINFO, &var) != 0) {
+-            return;
++        int page = 0;
++        std::uint8_t *dest_base = next_page(page);
++
++        for (int y = 0; y < height_; y++) {
++            const std::uint16_t *src = rgb565 + static_cast<std::size_t>(y) * width_;
++            std::uint8_t *dest = dest_base + static_cast<std::size_t>(y) * stride_;
++
++            if (bytes_per_pixel_ == 2) {
++                std::memcpy(dest, src, static_cast<std::size_t>(width_) * 2);
++            } else {
++                std::uint32_t *d32 = reinterpret_cast<std::uint32_t *>(dest);
++                for (int x = 0; x < width_; x++) {
++                    const std::uint32_t p = src[x];
++                    const std::uint32_t r = p >> 11, g = (p >> 5) & 63, b = p & 31;
++                    d32[x] = (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2));
++                }
++            }
+         }
+ 
+-        var.xoffset = 0;
+-        var.yoffset = static_cast<std::uint32_t>(page * height_);
+-        const int result = ioctl(fd_, FBIOPAN_DISPLAY, &var);
++        flip(page);
++    }
+ 
+-        if (pages_ > 1) {
+-            if (result == 0) {
+-                current_page_ = page;
++    bool fbdev_output::read_screen(std::uint16_t *rgb565) {
++        if (!mapped_ || !rgb565) {
++            return false;
++        }
++
++        const int page = (pages_ > 1) ? current_page_ : 0;
++        const std::uint8_t *src_base = mapped_ + static_cast<std::size_t>(page) * static_cast<std::size_t>(height_) * stride_;
++
++        for (int y = 0; y < height_; y++) {
++            const std::uint8_t *src = src_base + static_cast<std::size_t>(y) * stride_;
++            std::uint16_t *dest = rgb565 + static_cast<std::size_t>(y) * width_;
++
++            if (bytes_per_pixel_ == 2) {
++                std::memcpy(dest, src, static_cast<std::size_t>(width_) * 2);
+             } else {
+-                // No panning after all: draw into the first page from now on.
+-                pages_ = 1;
+-                current_page_ = 0;
++                const std::uint32_t *s32 = reinterpret_cast<const std::uint32_t *>(src);
++                for (int x = 0; x < width_; x++) {
++                    const std::uint32_t p = s32[x];
++                    dest[x] = static_cast<std::uint16_t>((((p >> 16) & 0xF8) << 8) | (((p >> 8) & 0xFC) << 3) | ((p & 0xFF) >> 3));
++                }
+             }
+         }
++
++        return true;
+     }
+ 
+     // Capture ----------------------------------------------------------------------------------------------------------------
+@@ -205,11 +308,7 @@ namespace eka2l1::funkey {
+         , frames_(0) {
+     }
+ 
+-    void capture_output::present(const std::uint32_t *rgba, const int width, const int height) {
+-        if (!rgba || (width <= 0) || (height <= 0)) {
+-            return;
+-        }
+-
++    void capture_output::write_frame(const std::uint32_t *rgba, const int width, const int height) {
+         {
+             std::lock_guard<std::mutex> guard(lock_);
+             width_ = width;
+@@ -220,6 +319,35 @@ namespace eka2l1::funkey {
+         frames_++;
+     }
+ 
++    void capture_output::write_picture(const std::uint16_t *rgb565) {
++        if (!rgb565) {
++            return;
++        }
++
++        std::lock_guard<std::mutex> guard(lock_);
++        last_frame_.resize(static_cast<std::size_t>(width_) * height_);
++
++        for (std::size_t i = 0; i < last_frame_.size(); i++) {
++            const std::uint32_t p = rgb565[i];
++            const std::uint32_t r = p >> 11, g = (p >> 5) & 63, b = p & 31;
++            last_frame_[i] = ((r << 3) | (r >> 2)) | (((g << 2) | (g >> 4)) << 8) | (((b << 3) | (b >> 2)) << 16) | 0xFF000000u;
++        }
++    }
++
++    bool capture_output::read_screen(std::uint16_t *rgb565) {
++        std::lock_guard<std::mutex> guard(lock_);
++        if (!rgb565 || last_frame_.empty()) {
++            return false;
++        }
++
++        for (std::size_t i = 0; i < last_frame_.size(); i++) {
++            const std::uint32_t p = last_frame_[i];
++            rgb565[i] = static_cast<std::uint16_t>(((p & 0xF8) << 8) | (((p >> 8) & 0xFC) << 3) | (((p >> 16) & 0xFF) >> 3));
++        }
++
++        return true;
++    }
++
+     bool capture_output::save_png(const std::string &path) {
+         std::lock_guard<std::mutex> guard(lock_);
+         if (last_frame_.empty()) {
+diff --git a/src/emu/funkey/src/font8x8_basic.h b/src/emu/funkey/src/font8x8_basic.h
+new file mode 100644
+index 000000000..e59af883e
+--- /dev/null
++++ b/src/emu/funkey/src/font8x8_basic.h
+@@ -0,0 +1,152 @@
++/**
++ * 8x8 monochrome bitmap fonts for rendering
++ * Author: Daniel Hepper <daniel@hepper.net>
++ *
++ * License: Public Domain
++ *
++ * Based on:
++ * // Summary: font8x8.h
++ * // 8x8 monochrome bitmap fonts for rendering
++ * //
++ * // Author:
++ * //     Marcel Sondaar
++ * //     International Business Machines (public domain VGA fonts)
++ * //
++ * // License:
++ * //     Public Domain
++ *
++ * Fetched from: http://dimensionalrift.homelinux.net/combuster/mos3/?p=viewsource&file=/modules/gfx/font8_8.asm
++ **/
++
++// Constant: font8x8_basic
++// Contains an 8x8 font map for unicode points U+0000 - U+007F (basic latin)
++static const unsigned char font8x8_basic[128][8] = {
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0000 (nul)
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0001
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0002
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0003
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0004
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0005
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0006
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0007
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0008
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0009
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+000A
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+000B
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+000C
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+000D
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+000E
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+000F
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0010
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0011
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0012
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0013
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0014
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0015
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0016
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0017
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0018
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0019
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+001A
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+001B
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+001C
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+001D
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+001E
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+001F
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0020 (space)
++    { 0x18, 0x3C, 0x3C, 0x18, 0x18, 0x00, 0x18, 0x00},   // U+0021 (!)
++    { 0x36, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0022 (")
++    { 0x36, 0x36, 0x7F, 0x36, 0x7F, 0x36, 0x36, 0x00},   // U+0023 (#)
++    { 0x0C, 0x3E, 0x03, 0x1E, 0x30, 0x1F, 0x0C, 0x00},   // U+0024 ($)
++    { 0x00, 0x63, 0x33, 0x18, 0x0C, 0x66, 0x63, 0x00},   // U+0025 (%)
++    { 0x1C, 0x36, 0x1C, 0x6E, 0x3B, 0x33, 0x6E, 0x00},   // U+0026 (&)
++    { 0x06, 0x06, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0027 (')
++    { 0x18, 0x0C, 0x06, 0x06, 0x06, 0x0C, 0x18, 0x00},   // U+0028 (()
++    { 0x06, 0x0C, 0x18, 0x18, 0x18, 0x0C, 0x06, 0x00},   // U+0029 ())
++    { 0x00, 0x66, 0x3C, 0xFF, 0x3C, 0x66, 0x00, 0x00},   // U+002A (*)
++    { 0x00, 0x0C, 0x0C, 0x3F, 0x0C, 0x0C, 0x00, 0x00},   // U+002B (+)
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x06},   // U+002C (,)
++    { 0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x00},   // U+002D (-)
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00},   // U+002E (.)
++    { 0x60, 0x30, 0x18, 0x0C, 0x06, 0x03, 0x01, 0x00},   // U+002F (/)
++    { 0x3E, 0x63, 0x73, 0x7B, 0x6F, 0x67, 0x3E, 0x00},   // U+0030 (0)
++    { 0x0C, 0x0E, 0x0C, 0x0C, 0x0C, 0x0C, 0x3F, 0x00},   // U+0031 (1)
++    { 0x1E, 0x33, 0x30, 0x1C, 0x06, 0x33, 0x3F, 0x00},   // U+0032 (2)
++    { 0x1E, 0x33, 0x30, 0x1C, 0x30, 0x33, 0x1E, 0x00},   // U+0033 (3)
++    { 0x38, 0x3C, 0x36, 0x33, 0x7F, 0x30, 0x78, 0x00},   // U+0034 (4)
++    { 0x3F, 0x03, 0x1F, 0x30, 0x30, 0x33, 0x1E, 0x00},   // U+0035 (5)
++    { 0x1C, 0x06, 0x03, 0x1F, 0x33, 0x33, 0x1E, 0x00},   // U+0036 (6)
++    { 0x3F, 0x33, 0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x00},   // U+0037 (7)
++    { 0x1E, 0x33, 0x33, 0x1E, 0x33, 0x33, 0x1E, 0x00},   // U+0038 (8)
++    { 0x1E, 0x33, 0x33, 0x3E, 0x30, 0x18, 0x0E, 0x00},   // U+0039 (9)
++    { 0x00, 0x0C, 0x0C, 0x00, 0x00, 0x0C, 0x0C, 0x00},   // U+003A (:)
++    { 0x00, 0x0C, 0x0C, 0x00, 0x00, 0x0C, 0x0C, 0x06},   // U+003B (;)
++    { 0x18, 0x0C, 0x06, 0x03, 0x06, 0x0C, 0x18, 0x00},   // U+003C (<)
++    { 0x00, 0x00, 0x3F, 0x00, 0x00, 0x3F, 0x00, 0x00},   // U+003D (=)
++    { 0x06, 0x0C, 0x18, 0x30, 0x18, 0x0C, 0x06, 0x00},   // U+003E (>)
++    { 0x1E, 0x33, 0x30, 0x18, 0x0C, 0x00, 0x0C, 0x00},   // U+003F (?)
++    { 0x3E, 0x63, 0x7B, 0x7B, 0x7B, 0x03, 0x1E, 0x00},   // U+0040 (@)
++    { 0x0C, 0x1E, 0x33, 0x33, 0x3F, 0x33, 0x33, 0x00},   // U+0041 (A)
++    { 0x3F, 0x66, 0x66, 0x3E, 0x66, 0x66, 0x3F, 0x00},   // U+0042 (B)
++    { 0x3C, 0x66, 0x03, 0x03, 0x03, 0x66, 0x3C, 0x00},   // U+0043 (C)
++    { 0x1F, 0x36, 0x66, 0x66, 0x66, 0x36, 0x1F, 0x00},   // U+0044 (D)
++    { 0x7F, 0x46, 0x16, 0x1E, 0x16, 0x46, 0x7F, 0x00},   // U+0045 (E)
++    { 0x7F, 0x46, 0x16, 0x1E, 0x16, 0x06, 0x0F, 0x00},   // U+0046 (F)
++    { 0x3C, 0x66, 0x03, 0x03, 0x73, 0x66, 0x7C, 0x00},   // U+0047 (G)
++    { 0x33, 0x33, 0x33, 0x3F, 0x33, 0x33, 0x33, 0x00},   // U+0048 (H)
++    { 0x1E, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x1E, 0x00},   // U+0049 (I)
++    { 0x78, 0x30, 0x30, 0x30, 0x33, 0x33, 0x1E, 0x00},   // U+004A (J)
++    { 0x67, 0x66, 0x36, 0x1E, 0x36, 0x66, 0x67, 0x00},   // U+004B (K)
++    { 0x0F, 0x06, 0x06, 0x06, 0x46, 0x66, 0x7F, 0x00},   // U+004C (L)
++    { 0x63, 0x77, 0x7F, 0x7F, 0x6B, 0x63, 0x63, 0x00},   // U+004D (M)
++    { 0x63, 0x67, 0x6F, 0x7B, 0x73, 0x63, 0x63, 0x00},   // U+004E (N)
++    { 0x1C, 0x36, 0x63, 0x63, 0x63, 0x36, 0x1C, 0x00},   // U+004F (O)
++    { 0x3F, 0x66, 0x66, 0x3E, 0x06, 0x06, 0x0F, 0x00},   // U+0050 (P)
++    { 0x1E, 0x33, 0x33, 0x33, 0x3B, 0x1E, 0x38, 0x00},   // U+0051 (Q)
++    { 0x3F, 0x66, 0x66, 0x3E, 0x36, 0x66, 0x67, 0x00},   // U+0052 (R)
++    { 0x1E, 0x33, 0x07, 0x0E, 0x38, 0x33, 0x1E, 0x00},   // U+0053 (S)
++    { 0x3F, 0x2D, 0x0C, 0x0C, 0x0C, 0x0C, 0x1E, 0x00},   // U+0054 (T)
++    { 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x3F, 0x00},   // U+0055 (U)
++    { 0x33, 0x33, 0x33, 0x33, 0x33, 0x1E, 0x0C, 0x00},   // U+0056 (V)
++    { 0x63, 0x63, 0x63, 0x6B, 0x7F, 0x77, 0x63, 0x00},   // U+0057 (W)
++    { 0x63, 0x63, 0x36, 0x1C, 0x1C, 0x36, 0x63, 0x00},   // U+0058 (X)
++    { 0x33, 0x33, 0x33, 0x1E, 0x0C, 0x0C, 0x1E, 0x00},   // U+0059 (Y)
++    { 0x7F, 0x63, 0x31, 0x18, 0x4C, 0x66, 0x7F, 0x00},   // U+005A (Z)
++    { 0x1E, 0x06, 0x06, 0x06, 0x06, 0x06, 0x1E, 0x00},   // U+005B ([)
++    { 0x03, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x40, 0x00},   // U+005C (\)
++    { 0x1E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x1E, 0x00},   // U+005D (])
++    { 0x08, 0x1C, 0x36, 0x63, 0x00, 0x00, 0x00, 0x00},   // U+005E (^)
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF},   // U+005F (_)
++    { 0x0C, 0x0C, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+0060 (`)
++    { 0x00, 0x00, 0x1E, 0x30, 0x3E, 0x33, 0x6E, 0x00},   // U+0061 (a)
++    { 0x07, 0x06, 0x06, 0x3E, 0x66, 0x66, 0x3B, 0x00},   // U+0062 (b)
++    { 0x00, 0x00, 0x1E, 0x33, 0x03, 0x33, 0x1E, 0x00},   // U+0063 (c)
++    { 0x38, 0x30, 0x30, 0x3e, 0x33, 0x33, 0x6E, 0x00},   // U+0064 (d)
++    { 0x00, 0x00, 0x1E, 0x33, 0x3f, 0x03, 0x1E, 0x00},   // U+0065 (e)
++    { 0x1C, 0x36, 0x06, 0x0f, 0x06, 0x06, 0x0F, 0x00},   // U+0066 (f)
++    { 0x00, 0x00, 0x6E, 0x33, 0x33, 0x3E, 0x30, 0x1F},   // U+0067 (g)
++    { 0x07, 0x06, 0x36, 0x6E, 0x66, 0x66, 0x67, 0x00},   // U+0068 (h)
++    { 0x0C, 0x00, 0x0E, 0x0C, 0x0C, 0x0C, 0x1E, 0x00},   // U+0069 (i)
++    { 0x30, 0x00, 0x30, 0x30, 0x30, 0x33, 0x33, 0x1E},   // U+006A (j)
++    { 0x07, 0x06, 0x66, 0x36, 0x1E, 0x36, 0x67, 0x00},   // U+006B (k)
++    { 0x0E, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x1E, 0x00},   // U+006C (l)
++    { 0x00, 0x00, 0x33, 0x7F, 0x7F, 0x6B, 0x63, 0x00},   // U+006D (m)
++    { 0x00, 0x00, 0x1F, 0x33, 0x33, 0x33, 0x33, 0x00},   // U+006E (n)
++    { 0x00, 0x00, 0x1E, 0x33, 0x33, 0x33, 0x1E, 0x00},   // U+006F (o)
++    { 0x00, 0x00, 0x3B, 0x66, 0x66, 0x3E, 0x06, 0x0F},   // U+0070 (p)
++    { 0x00, 0x00, 0x6E, 0x33, 0x33, 0x3E, 0x30, 0x78},   // U+0071 (q)
++    { 0x00, 0x00, 0x3B, 0x6E, 0x66, 0x06, 0x0F, 0x00},   // U+0072 (r)
++    { 0x00, 0x00, 0x3E, 0x03, 0x1E, 0x30, 0x1F, 0x00},   // U+0073 (s)
++    { 0x08, 0x0C, 0x3E, 0x0C, 0x0C, 0x2C, 0x18, 0x00},   // U+0074 (t)
++    { 0x00, 0x00, 0x33, 0x33, 0x33, 0x33, 0x6E, 0x00},   // U+0075 (u)
++    { 0x00, 0x00, 0x33, 0x33, 0x33, 0x1E, 0x0C, 0x00},   // U+0076 (v)
++    { 0x00, 0x00, 0x63, 0x6B, 0x7F, 0x7F, 0x36, 0x00},   // U+0077 (w)
++    { 0x00, 0x00, 0x63, 0x36, 0x1C, 0x36, 0x63, 0x00},   // U+0078 (x)
++    { 0x00, 0x00, 0x33, 0x33, 0x33, 0x3E, 0x30, 0x1F},   // U+0079 (y)
++    { 0x00, 0x00, 0x3F, 0x19, 0x0C, 0x26, 0x3F, 0x00},   // U+007A (z)
++    { 0x38, 0x0C, 0x0C, 0x07, 0x0C, 0x0C, 0x38, 0x00},   // U+007B ({)
++    { 0x18, 0x18, 0x18, 0x00, 0x18, 0x18, 0x18, 0x00},   // U+007C (|)
++    { 0x07, 0x0C, 0x0C, 0x38, 0x0C, 0x0C, 0x07, 0x00},   // U+007D (})
++    { 0x6E, 0x3B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},   // U+007E (~)
++    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}    // U+007F
++};
+diff --git a/src/emu/funkey/src/main.cpp b/src/emu/funkey/src/main.cpp
+old mode 100755
+new mode 100644
+index 5169304e4..80fa6869e
+--- a/src/emu/funkey/src/main.cpp
++++ b/src/emu/funkey/src/main.cpp
+@@ -32,6 +32,7 @@
+ #include <funkey/display.h>
+ #include <funkey/fkos.h>
+ #include <funkey/input.h>
++#include <funkey/menu.h>
+ #include <funkey/state.h>
+ 
+ #include <common/fileutils.h>
+@@ -50,6 +51,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <fstream>
++#include <mutex>
+ #include <sstream>
+ #include <string>
+ #include <thread>
+@@ -61,9 +63,123 @@
+ using namespace eka2l1;
+ 
+ namespace {
+-    // Set by the Menu key (and the run limits): end the main loop.
++    // Set by the menu's EXIT GAME: end the main loop.
+     std::atomic<bool> signal_quit{ false };
+ 
++    // The keys, from the console (the input thread) and the scripted presses (the main loop), to the game or to the
++    // menu. Menu asks for the menu; while it is open the keys are its own. The keys the game holds when it opens are
++    // let go for the game, and a release the game would not expect (a key pressed in the menu and held when it
++    // closed) is not passed on.
++    class key_router {
++        eka2l1::funkey::emulator &state_;
++        std::mutex lock_;
++        std::vector<int> game_held_; // the keys the game was told are down
++        bool menu_open_ = false;
++        bool menu_requested_ = false;
++        unsigned menu_held_ = 0; // menu keys (bits of menu_key) held, open or not
++        unsigned menu_pressed_ = 0; // pressed since the menu's last step
++
++        static int menu_key_of(const int code) {
++            using namespace eka2l1::funkey;
++            switch (code) {
++            case FUNKEY_KEY_UP:
++                return MENU_KEY_UP;
++            case FUNKEY_KEY_DOWN:
++                return MENU_KEY_DOWN;
++            case FUNKEY_KEY_LEFT:
++                return MENU_KEY_LEFT;
++            case FUNKEY_KEY_RIGHT:
++                return MENU_KEY_RIGHT;
++            case FUNKEY_KEY_A:
++                return MENU_KEY_A;
++            case FUNKEY_KEY_B:
++                return MENU_KEY_B;
++            case FUNKEY_KEY_MENU:
++                return MENU_KEY_MENU;
++            default:
++                return -1;
++            }
++        }
++
++    public:
++        explicit key_router(eka2l1::funkey::emulator &state)
++            : state_(state) {
++        }
++
++        void route(const int code, const bool pressed) {
++            const std::lock_guard<std::mutex> guard(lock_);
++            const int menu_key = menu_key_of(code);
++
++            if (menu_key >= 0) {
++                if (pressed) {
++                    menu_held_ |= 1u << menu_key;
++                    if (menu_open_) {
++                        menu_pressed_ |= 1u << menu_key;
++                    }
++                } else {
++                    menu_held_ &= ~(1u << menu_key);
++                }
++            }
++
++            if (code == eka2l1::funkey::FUNKEY_KEY_MENU) {
++                if (pressed && !menu_open_) {
++                    menu_requested_ = true;
++                }
++                return;
++            }
++
++            if (menu_open_) {
++                return;
++            }
++
++            const auto held = std::find(game_held_.begin(), game_held_.end(), code);
++            if (pressed) {
++                if (held == game_held_.end()) {
++                    game_held_.push_back(code);
++                }
++            } else if (held != game_held_.end()) {
++                game_held_.erase(held);
++            } else {
++                return;
++            }
++
++            state_.key_event(code, pressed);
++        }
++
++        // Menu was pressed: the keys are the menu's from now on, the game's are let go. Gives the menu keys held.
++        bool take_menu_request(unsigned &held) {
++            const std::lock_guard<std::mutex> guard(lock_);
++            if (!menu_requested_) {
++                return false;
++            }
++
++            menu_requested_ = false;
++            menu_open_ = true;
++            menu_pressed_ = 0;
++
++            for (const int code : game_held_) {
++                state_.key_event(code, false);
++            }
++            game_held_.clear();
++
++            held = menu_held_;
++            return true;
++        }
++
++        void menu_keys(unsigned &held, unsigned &pressed) {
++            const std::lock_guard<std::mutex> guard(lock_);
++            held = menu_held_;
++            pressed = menu_pressed_;
++            menu_pressed_ = 0;
++        }
++
++        void menu_closed() {
++            const std::lock_guard<std::mutex> guard(lock_);
++            menu_open_ = false;
++            menu_requested_ = false;
++        }
++    };
++
+     // A frame presented, as the screen watch copies it.
+     struct frame_copy {
+         std::vector<std::uint32_t> pixels;
+@@ -230,6 +346,7 @@ namespace {
+                     std::fprintf(stderr, "unknown picture mode %s\n", v.c_str());
+                     return false;
+                 }
++                opts.picture_given = true;
+             } else if (arg == "--linear") {
+                 opts.nearest = false;
+             } else if (arg == "--screenshot") {
+@@ -276,6 +393,39 @@ namespace {
+         return true;
+     }
+ 
++    // The menu's settings, kept in the data directory (the working directory): the picture mode, by the names
++    // --picture takes.
++    constexpr const char *MENU_SETTINGS = "menu.cfg";
++    constexpr const char *picture_mode_names[] = { "centered", "fit", "stretch" };
++
++    void load_menu_settings(eka2l1::funkey::options &opts) {
++        std::ifstream in(MENU_SETTINGS);
++        std::string line;
++        while (std::getline(in, line)) {
++            while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back()))) {
++                line.pop_back(); // a file edited on Windows: "\r\n"
++            }
++
++            if (line.rfind("picture=", 0) != 0) {
++                continue;
++            }
++
++            for (int i = 0; i < eka2l1::funkey::MENU_PICTURE_MODES; i++) {
++                if (line.compare(8, std::string::npos, picture_mode_names[i]) == 0) {
++                    opts.picture = static_cast<eka2l1::funkey::picture_mode>(i);
++                }
++            }
++        }
++    }
++
++    void save_menu_settings(const eka2l1::funkey::options &opts) {
++        std::ofstream out(MENU_SETTINGS, std::ios::trunc);
++        out << "# The in-game menu's settings\npicture=" << picture_mode_names[static_cast<int>(opts.picture)] << "\n";
++        if (!out) {
++            LOG_WARN(FRONTEND_CMDLINE, "Can't write {}: the picture mode is for this run only", MENU_SETTINGS);
++        }
++    }
++
+     // Resident set and swap of this process, in KB, from /proc/self/status.
+     void read_memory(long &resident_kb, long &swap_kb) {
+         resident_kb = 0;
+@@ -326,6 +476,12 @@ int main(int argc, char **argv) {
+         return 1;
+     }
+ 
++    // The picture mode chosen in the menu last time, unless --picture says otherwise (stage one entered the data
++    // directory).
++    if (!state.opts.picture_given) {
++        load_menu_settings(state.opts);
++    }
++
+     fkos_describe();
+     fkos_install_crash_handler();
+     if (fkos_is_funkey()) {
+@@ -380,14 +536,11 @@ int main(int argc, char **argv) {
+ 
+     // The keys. The console's button daemon (or the VM's stand-in) may bring its keyboard up after us: looked for
+     // again every two seconds until found. On a PC without input devices the emulator runs without keys.
++    key_router keys(state);
++    eka2l1::funkey::menu menu;
+     eka2l1::funkey::evdev_input input;
+-    auto on_key = [&state](const int key, const bool pressed) { state.key_event(key, pressed); };
+-    auto on_menu = [](const int, const bool pressed) {
+-        if (pressed) {
+-            LOG_INFO(FRONTEND_CMDLINE, "Menu pressed: exiting (the menu comes later)");
+-            signal_quit = true;
+-        }
+-    };
++    auto on_key = [&keys](const int key, const bool pressed) { keys.route(key, pressed); };
++    auto on_menu = on_key;
+     bool input_started = false;
+     auto last_input_scan = std::chrono::steady_clock::now();
+     if (input.open(state.opts.input_devices) > 0) {
+@@ -488,6 +641,49 @@ int main(int argc, char **argv) {
+             }
+         }
+ 
++        // The menu, stepped every 20 ms while open; the guest is paused meanwhile. Its pictures count as frames
++        // presented, for the scripted keys.
++        if (!menu.is_open()) {
++            unsigned held = 0;
++            if (keys.take_menu_request(held)) {
++                state.pause_emulation();
++                if (menu.open(*state.display, held, static_cast<int>(state.opts.picture))) {
++                    state.frames_presented++;
++                } else {
++                    LOG_INFO(FRONTEND_CMDLINE, "Menu pressed: no menu on this screen, exiting");
++                    state.resume_emulation();
++                    keys.menu_closed();
++                    signal_quit = true;
++                }
++            }
++        } else if (!signal_quit) {
++            unsigned held = 0, pressed = 0;
++            bool shown = false;
++            keys.menu_keys(held, pressed);
++
++            const eka2l1::funkey::menu_result result = menu.step(held, pressed, shown);
++            if (shown) {
++                state.frames_presented++;
++            }
++
++            if (result == eka2l1::funkey::menu_result::closed) {
++                // A new picture mode is taken by the game's next frame (the OS thread, waiting, reads it then).
++                if (menu.picture() != static_cast<int>(state.opts.picture)) {
++                    state.opts.picture = static_cast<eka2l1::funkey::picture_mode>(menu.picture());
++                    save_menu_settings(state.opts);
++                    LOG_INFO(FRONTEND_CMDLINE, "Picture mode: {}", picture_mode_names[menu.picture()]);
++                }
++
++                menu.close();
++                keys.menu_closed();
++                state.resume_emulation();
++                state.frames_presented++;
++            } else if (result == eka2l1::funkey::menu_result::exit) {
++                // "Exiting..." stays on the screen while the emulator stops.
++                signal_quit = true;
++            }
++        }
++
+         if (state.watch_screen) {
+             frame_copy latest;
+             {
+@@ -531,7 +727,7 @@ int main(int argc, char **argv) {
+                     if (state.winserv) {
+                         state.winserv->set_keyboard_repeat_rate(10000000, 100000);
+                     }
+-                    state.key_event(sk.key, true);
++                    keys.route(sk.key, true);
+                     phase = key_phase::held;
+                     key_down_at = seconds;
+                     key_down_frame = frames;
+@@ -545,7 +741,7 @@ int main(int argc, char **argv) {
+                 const std::uint64_t min_frames = (sk.retry > 0) ? 1 : 2;
+                 const double max_wait = (sk.retry > 0) ? 0.25 : 3.0;
+                 if ((seconds >= key_down_at + sk.hold) && ((frames >= key_down_frame + min_frames) || (seconds >= key_down_at + sk.hold + max_wait))) {
+-                    state.key_event(sk.key, false);
++                    keys.route(sk.key, false);
+                     key_up_frame = frames;
+                     if (sk.retry > 0) {
+                         phase = key_phase::effect;
+diff --git a/src/emu/funkey/src/menu.cpp b/src/emu/funkey/src/menu.cpp
+new file mode 100644
+index 000000000..51353e84d
+--- /dev/null
++++ b/src/emu/funkey/src/menu.cpp
+@@ -0,0 +1,578 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++// The menu. See menu.h.
++//
++// The look is that of FunKey-OS's emulators' menus, as my other FunKey S projects draw it (their menu, which this
++// follows): a 180x140 box of light grey (236) with rounded corners in the middle of the screen, the game behind it
++// darkened by black at 100/255, dark grey text (85) in Open Sans Bold 22 for the item and 16 for its value, lines 18
++// pixels apart from the box's middle, 20x13 arrows halfway between the box and the screen's edges, volume and
++// brightness as ten bars across 100x20 pixels, and the next item sliding in 30 pixels a picture at 50 pictures a
++// second. The box and the arrows are drawn rather than loaded.
++//
++// The items are on two pages: the main one (VOLUME, BRIGHTNESS, ASPECT RATIO, CONTROLS, EXIT GAME) and CONTROLS. A
++// opens CONTROLS, B goes back; a page's name is at the top of its box.
++
++#include <funkey/display.h>
++#include <funkey/fkos.h>
++#include <funkey/menu.h>
++#include <funkey/text.h>
++
++#include <common/log.h>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++
++namespace eka2l1::funkey {
++    namespace {
++        constexpr int W = 240;
++        constexpr int H = 240;
++        constexpr int PIXELS = W * H;
++
++        constexpr int SCROLL_PX = 30; // the next item slides in over 8 pictures
++        constexpr int BOX_W = 180;
++        constexpr int BOX_H = 140;
++        constexpr int BOX_X = (W - BOX_W) / 2;
++        constexpr int BOX_Y = (H - BOX_H) / 2;
++        constexpr int BOX_RADIUS = 5;
++        constexpr int LINE = 18; // lines of text, from the box's middle
++        constexpr std::uint32_t TEXT_RGB = 0x555555;
++        constexpr std::uint32_t BOX_RGB = 0xececec;
++        constexpr int DIM = 155; // what is left of the game behind (black at 100/255 over it)
++        constexpr int ARROW_W = 20;
++        constexpr int ARROW_H = 13;
++        constexpr int BAR_W = 100;
++        constexpr int BAR_H = 20;
++        constexpr int BARS = 10;
++        constexpr int STEP = 10; // volume and brightness, percent
++        constexpr unsigned REPEAT_FIRST = 25; // a held direction repeats after 0.5 s...
++        constexpr unsigned REPEAT_NEXT = 5; // ...every 0.1 s
++        constexpr unsigned REFRESH_TICKS = 15; // the picture shown again this often, for the display's overlay
++
++        enum item {
++            // the main page
++            ITEM_VOLUME,
++            ITEM_BRIGHTNESS,
++            ITEM_PICTURE,
++            ITEM_CONTROLS,
++            ITEM_EXIT,
++            // CONTROLS: the FunKey's buttons and the N-Gage keys they are (the frontend's default key table,
++            // install_default_keybinds in input.cpp)
++            ITEM_KEY_DPAD,
++            ITEM_KEY_A,
++            ITEM_KEY_B,
++            ITEM_KEY_X,
++            ITEM_KEY_Y,
++            ITEM_KEY_L,
++            ITEM_KEY_R,
++            ITEM_KEY_START,
++            ITEM_KEY_FN,
++            ITEM_KEY_FN_LEFT,
++            ITEM_KEY_FN_RIGHT,
++            ITEM_KEY_FN_DOWN,
++            ITEM_KEY_FN_L,
++            ITEM_KEY_FN_R,
++            ITEM_KEY_MENU,
++            ITEM_COUNT
++        };
++
++        constexpr const char *titles[ITEM_COUNT] = {
++            "VOLUME", "BRIGHTNESS", "ASPECT RATIO", "CONTROLS", "EXIT GAME",
++            "D-PAD", "A", "B", "X", "Y", "L", "R", "START", "FN", "FN + LEFT", "FN + RIGHT", "FN + DOWN", "FN + L",
++            "FN + R", "MENU"
++        };
++
++        // What each FunKey button is on the N-Gage (the CONTROLS page)
++        constexpr const char *key_values[ITEM_COUNT] = {
++            nullptr, nullptr, nullptr, nullptr, nullptr,
++            "THE ARROWS", "KEY 5", "RIGHT SOFT KEY", "KEY 3", "KEY 0", "KEY 7", "KEY 9", "LEFT SOFT KEY", "KEY #",
++            "KEY 1", "KEY *", "KEY 2", "KEY 4", "KEY 6", "THIS MENU"
++        };
++
++        // The item's name, in lines from the box's middle
++        constexpr int title_lines[ITEM_COUNT] = {
++            -1, -1, -1, -1, 0, // main
++            -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 // CONTROLS
++        };
++
++        // The picture modes (menu.h): the phone's screen as it is in the middle, zoomed to the screen's height
++        // keeping its shape, or stretched over the whole screen
++        constexpr const char *picture_names[MENU_PICTURE_MODES] = { "ORIGINAL", "ZOOMED", "STRETCHED" };
++
++        enum { PAGE_MAIN, PAGE_CONTROLS, PAGE_COUNT };
++
++        struct page_info {
++            const char *name; // at the top of its box (none on the main page)
++            int first, count; // its items
++            int parent; // the item it opens from, on the main page
++        };
++
++        constexpr page_info pages[PAGE_COUNT] = {
++            { nullptr, ITEM_VOLUME, ITEM_KEY_DPAD - ITEM_VOLUME, -1 },
++            { "CONTROLS", ITEM_KEY_DPAD, ITEM_COUNT - ITEM_KEY_DPAD, ITEM_CONTROLS },
++        };
++
++        constexpr unsigned bit(const int key) {
++            return 1u << key;
++        }
++
++        unsigned char corner[BOX_RADIUS][BOX_RADIUS]; // the box's top left corner, coverage
++        unsigned char arrow[ARROW_H][ARROW_W]; // the arrow pointing up, coverage
++
++        std::uint16_t rgb565(const std::uint32_t rgb) {
++            return static_cast<std::uint16_t>((((rgb >> 19) & 31) << 11) | (((rgb >> 10) & 63) << 5) | ((rgb >> 3) & 31));
++        }
++
++        std::uint16_t dimmed(const std::uint16_t p) {
++            const int r = p >> 11, g = (p >> 5) & 63, b = p & 31;
++            return static_cast<std::uint16_t>(((r * DIM / 255) << 11) | ((g * DIM / 255) << 5) | (b * DIM / 255));
++        }
++
++        // Coverage of the corner's pixels and the arrow's, from 4x4 points in each
++        void make_shapes() {
++            static bool done = false;
++            if (done) {
++                return;
++            }
++
++            for (int y = 0; y < BOX_RADIUS; y++) {
++                for (int x = 0; x < BOX_RADIUS; x++) {
++                    int n = 0;
++                    for (int sy = 0; sy < 4; sy++) {
++                        for (int sx = 0; sx < 4; sx++) {
++                            const float dx = BOX_RADIUS - (x + (sx + 0.5f) / 4);
++                            const float dy = BOX_RADIUS - (y + (sy + 0.5f) / 4);
++                            n += (dx * dx + dy * dy) <= BOX_RADIUS * BOX_RADIUS;
++                        }
++                    }
++                    corner[y][x] = static_cast<unsigned char>(n * 255 / 16);
++                }
++            }
++
++            for (int y = 0; y < ARROW_H; y++) {
++                for (int x = 0; x < ARROW_W; x++) {
++                    int n = 0;
++                    for (int sy = 0; sy < 4; sy++) {
++                        for (int sx = 0; sx < 4; sx++) {
++                            const float px = x + (sx + 0.5f) / 4 - ARROW_W / 2.0f;
++                            const float py = y + (sy + 0.5f) / 4;
++                            const float half = 1.0f + 0.85f * py;
++                            n += (px >= -half) && (px <= half);
++                        }
++                    }
++                    arrow[y][x] = static_cast<unsigned char>(n * 255 / 16);
++                }
++            }
++
++            done = true;
++        }
++
++        int box_alpha(const int x, const int y) {
++            const int cx = (x < BOX_RADIUS) ? x : ((x >= BOX_W - BOX_RADIUS) ? BOX_W - 1 - x : -1);
++            const int cy = (y < BOX_RADIUS) ? y : ((y >= BOX_H - BOX_RADIUS) ? BOX_H - 1 - y : -1);
++            return ((cx < 0) || (cy < 0)) ? 255 : corner[cy][cx];
++        }
++
++        int clamp_percent(const int value) {
++            return (value < 0) ? 0 : ((value > 100) ? 100 : value);
++        }
++
++        // An item of the page, the first if it isn't one
++        int on_page(const int page, const int item) {
++            const page_info &p = pages[page];
++            return ((item >= p.first) && (item < p.first + p.count)) ? item : p.first;
++        }
++    }
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // Drawing
++
++    void menu::fill(const int x, const int y, const int w, const int h, const std::uint32_t rgb) {
++        const std::uint16_t c = rgb565(rgb);
++        for (int j = (y < 0) ? 0 : y; (j < y + h) && (j < H); j++) {
++            for (int i = (x < 0) ? 0 : x; (i < x + w) && (i < W); i++) {
++                out_[j * W + i] = c;
++            }
++        }
++    }
++
++    void menu::draw_box(const int dy) {
++        const std::uint16_t c = rgb565(BOX_RGB);
++        for (int y = 0; y < BOX_H; y++) {
++            const int py = BOX_Y + dy + y;
++            if ((py < 0) || (py >= H)) {
++                continue;
++            }
++
++            std::uint16_t *row = out_.data() + py * W + BOX_X;
++            for (int x = 0; x < BOX_W; x++) {
++                const int a = box_alpha(x, y);
++                if (a == 255) {
++                    row[x] = c;
++                } else if (a > 0) {
++                    row[x] = text_blend(row[x], BOX_RGB, a);
++                }
++            }
++        }
++    }
++
++    void menu::draw_arrows() {
++        const int x0 = (W - ARROW_W) / 2, top = (H - BOX_H) / 4 - ARROW_H / 2;
++        const int bottom = H - (H - BOX_H) / 4 - ARROW_H / 2;
++
++        for (int y = 0; y < ARROW_H; y++) {
++            for (int x = 0; x < ARROW_W; x++) {
++                const int a = arrow[y][x];
++                if (a > 0) {
++                    std::uint16_t &up = out_[(top + y) * W + x0 + x];
++                    std::uint16_t &down = out_[(bottom + ARROW_H - 1 - y) * W + x0 + x];
++                    up = text_blend(up, BOX_RGB, a);
++                    down = text_blend(down, BOX_RGB, a);
++                }
++            }
++        }
++    }
++
++    // Text in the middle of the screen across, line pixels below its middle
++    void menu::centered(int font, const int line, const int dy, const char *s) {
++        if ((font == FONT_TITLE) && (text_width(FONT_TITLE, s) > BOX_W - 8)) {
++            font = FONT_INFO; // the built-in font's titles are wider
++        }
++
++        const text_font f = static_cast<text_font>(font);
++        const int x = (W - text_width(f, s)) / 2;
++        const int y = H / 2 - text_height(f) / 2 + line + dy;
++        text_draw(out_.data(), W, W, H, f, x, y, s, TEXT_RGB);
++    }
++
++    void menu::draw_bar(const int dy, const int percent) {
++        const int bar_w = (BAR_W / BARS) * 3 / 4 + 1, gap = bar_w / 3;
++        const int x0 = (W - BAR_W) / 2, y0 = H / 2 - BAR_H / 2 + LINE + dy;
++        const int full = (percent < 0) ? 0 : BARS * percent / 100;
++
++        for (int i = 0; i < BARS; i++) {
++            const int x = x0 + i * (bar_w + gap);
++            fill(x, y0, bar_w, BAR_H, TEXT_RGB);
++            if (i >= full) {
++                fill(x + 1, y0 + 1, bar_w - 2, BAR_H - 2, BOX_RGB);
++            }
++        }
++    }
++
++    // An item in its box, dy pixels below its place
++    void menu::draw_item(const int item, const int dy) {
++        draw_box(dy);
++
++        if (pages[page_].name) {
++            text_draw(out_.data(), W, W, H, FONT_SMALL, (W - text_width(FONT_SMALL, pages[page_].name)) / 2,
++                BOX_Y + 6 + dy, pages[page_].name, TEXT_RGB);
++        }
++
++        centered(FONT_TITLE, title_lines[item] * LINE, dy, titles[item]);
++
++        switch (item) {
++        case ITEM_VOLUME:
++            draw_bar(dy, volume_);
++            break;
++
++        case ITEM_BRIGHTNESS:
++            draw_bar(dy, brightness_);
++            break;
++
++        case ITEM_PICTURE:
++            centered(FONT_INFO, LINE, dy, picture_names[picture_]);
++            break;
++
++        case ITEM_CONTROLS:
++            centered(FONT_INFO, LINE, dy, "Press A");
++            break;
++
++        case ITEM_EXIT:
++            if (busy_) {
++                centered(FONT_INFO, 2 * LINE, dy, "Exiting...");
++            } else if (confirm_ && (item == item_)) {
++                centered(FONT_INFO, 2 * LINE, dy, "Are you sure ?");
++            }
++            break;
++
++        default:
++            if (key_values[item]) {
++                centered(FONT_INFO, LINE, dy, key_values[item]);
++            }
++            break;
++        }
++    }
++
++    void menu::draw() {
++        std::memcpy(out_.data(), dim_.data(), PIXELS * sizeof(std::uint16_t));
++
++        if (slide_ == 0) {
++            draw_item(item_, 0);
++            draw_arrows();
++        } else {
++            const int s = slide_ * offset_;
++            draw_item(prev_, -s);
++            draw_item(item_, (s > 0) ? H - s : -(H + s));
++        }
++
++        display_->show_picture(out_.data());
++    }
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // Keys
++
++    // The keys pressed since the last step, and held directions repeated
++    unsigned menu::keys_pressed(const unsigned held, const unsigned pressed) {
++        unsigned result = 0;
++
++        for (int k = 0; k < MENU_KEY_COUNT; k++) {
++            const bool down = (held & bit(k)) != 0;
++            const bool was_down = (held_ & bit(k)) != 0;
++
++            if ((pressed & bit(k)) || (down && !was_down)) {
++                result |= bit(k);
++            } else if (down && (k <= MENU_KEY_RIGHT) && (held_ticks_[k] >= REPEAT_FIRST)
++                && ((held_ticks_[k] - REPEAT_FIRST) % REPEAT_NEXT == 0)) {
++                result |= bit(k);
++            }
++
++            held_ticks_[k] = down ? held_ticks_[k] + 1 : 0;
++        }
++
++        held_ = held;
++        return result;
++    }
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // The menu
++
++    // Left or Right on the item shown
++    void menu::change(const int dir) {
++        switch (item_) {
++        case ITEM_VOLUME:
++            if (volume_ >= 0) {
++                volume_ = clamp_percent(volume_ + dir * STEP);
++                fkos_volume_set(volume_);
++            }
++            break;
++
++        case ITEM_BRIGHTNESS:
++            if (brightness_ >= 0) {
++                brightness_ = clamp_percent(brightness_ + dir * STEP);
++                fkos_brightness_set(brightness_);
++            }
++            break;
++
++        case ITEM_PICTURE:
++            picture_ = (picture_ + dir + MENU_PICTURE_MODES) % MENU_PICTURE_MODES;
++            break;
++
++        default:
++            break;
++        }
++
++        confirm_ = false;
++    }
++
++    // Another page, on the item shown last there
++    void menu::open_page(const int page) {
++        page_item_[page_] = item_;
++        page_ = page;
++        item_ = on_page(page, page_item_[page]);
++        confirm_ = false;
++    }
++
++    // B: the main page, on the item this one opens from
++    void menu::go_back() {
++        page_item_[page_] = item_;
++        item_ = pages[page_].parent;
++        page_ = PAGE_MAIN;
++        confirm_ = false;
++    }
++
++    // A on the item shown: 1 to exit the game, 0 to go on
++    int menu::choose() {
++        switch (item_) {
++        case ITEM_CONTROLS:
++            open_page(PAGE_CONTROLS);
++            break;
++
++        case ITEM_EXIT:
++            if (confirm_) {
++                busy_ = true;
++                draw();
++                return 1;
++            }
++            confirm_ = true;
++            break;
++
++        default:
++            break;
++        }
++
++        return 0;
++    }
++
++    bool menu::open(display_output &display, const unsigned held, const int picture) {
++        picture_ = ((picture >= 0) && (picture < MENU_PICTURE_MODES)) ? picture : 0;
++
++        if ((display.width() != W) || (display.height() != H)) {
++            LOG_WARN(FRONTEND_CMDLINE, "Menu: the screen is {}x{}, not {}x{}: no menu", display.width(), display.height(), W, H);
++            return false;
++        }
++
++        game_.assign(PIXELS, 0);
++        dim_.resize(PIXELS);
++        out_.resize(PIXELS);
++
++        // The game's frames wait from now on (a frame being shown is done first)
++        display.hold(true);
++
++        if (!display.read_picture(game_.data())) {
++            std::fill(game_.begin(), game_.end(), 0);
++        }
++
++        for (int i = 0; i < PIXELS; i++) {
++            dim_[i] = dimmed(game_[i]);
++        }
++
++        make_shapes();
++        text_open();
++
++        display_ = &display;
++        volume_ = fkos_volume_get();
++        brightness_ = fkos_brightness_get();
++
++        // The main page, on the item it was left on (CONTROLS after its page)
++        page_ = PAGE_MAIN;
++        item_ = on_page(PAGE_MAIN, page_item_[PAGE_MAIN]);
++        prev_ = item_;
++        slide_ = offset_ = 0;
++        confirm_ = busy_ = false;
++        ticks_ = 0;
++
++        // The keys held when the menu opens (Menu itself) don't count as pressed
++        held_ = held;
++        for (int k = 0; k < MENU_KEY_COUNT; k++) {
++            held_ticks_[k] = (held & bit(k)) ? 1 : 0;
++        }
++
++        LOG_INFO(FRONTEND_CMDLINE, "Menu: open (volume {}, brightness {}, picture {})", volume_, brightness_,
++            picture_names[picture_]);
++        draw();
++        fkos_amp(0);
++        return true;
++    }
++
++    menu_result menu::step(const unsigned held, const unsigned pressed, bool &shown) {
++        menu_result result = menu_result::open;
++        bool redraw = false;
++        shown = false;
++
++        if (!display_) {
++            return menu_result::closed;
++        }
++
++        const unsigned keys = keys_pressed(held, pressed);
++
++        if ((slide_ == 0) && keys) {
++            if (keys & bit(MENU_KEY_MENU)) {
++                result = menu_result::closed;
++            } else if (keys & (bit(MENU_KEY_UP) | bit(MENU_KEY_DOWN))) {
++                const page_info &p = pages[page_];
++                slide_ = (keys & bit(MENU_KEY_DOWN)) ? 1 : -1;
++                prev_ = item_;
++                item_ = p.first + (item_ - p.first + slide_ + p.count) % p.count;
++                offset_ = 0;
++                confirm_ = false;
++            } else if (keys & (bit(MENU_KEY_LEFT) | bit(MENU_KEY_RIGHT))) {
++                change((keys & bit(MENU_KEY_RIGHT)) ? 1 : -1);
++                redraw = true;
++            } else if (keys & bit(MENU_KEY_A)) {
++                if (choose()) {
++                    shown = true;
++                    result = menu_result::exit;
++                }
++                redraw = (result == menu_result::open);
++            } else if (keys & bit(MENU_KEY_B)) {
++                if (confirm_) {
++                    confirm_ = false;
++                } else if (page_ != PAGE_MAIN) {
++                    go_back();
++                }
++                redraw = true;
++            }
++        }
++
++        if (result != menu_result::open) {
++            page_item_[page_] = item_;
++            if (page_ != PAGE_MAIN) {
++                page_item_[PAGE_MAIN] = ITEM_CONTROLS;
++            }
++
++            LOG_INFO(FRONTEND_CMDLINE, "Menu: {} (picture {})", (result == menu_result::exit) ? "exit game" : "closed",
++                picture_names[picture_]);
++            return result;
++        }
++
++        if (slide_ != 0) {
++            offset_ += SCROLL_PX;
++            if (offset_ >= H) {
++                slide_ = offset_ = 0;
++            }
++            redraw = true;
++        }
++
++        if (redraw) {
++            draw();
++            shown = true;
++        } else if (++ticks_ % REFRESH_TICKS == 0) {
++            display_->show_picture(out_.data());
++            shown = true;
++        }
++
++        return result;
++    }
++
++    void menu::close() {
++        if (!display_) {
++            return;
++        }
++
++        // The game's picture again (or the frame that came while the menu was open)
++        display_->show_picture(game_.data());
++        display_->hold(false);
++
++        // FunKey-OS's volume tool switches the amplifier off at 0 and on otherwise
++        if (volume_ != 0) {
++            fkos_amp(1);
++        }
++
++        display_ = nullptr;
++        game_.clear();
++        dim_.clear();
++        out_.clear();
++        game_.shrink_to_fit();
++        dim_.shrink_to_fit();
++        out_.shrink_to_fit();
++        text_close();
++    }
++}
+diff --git a/src/emu/funkey/src/state.cpp b/src/emu/funkey/src/state.cpp
+old mode 100755
+new mode 100644
+index 585916952..ea369ea96
+--- a/src/emu/funkey/src/state.cpp
++++ b/src/emu/funkey/src/state.cpp
+@@ -407,9 +407,11 @@ namespace eka2l1::funkey {
+             const int x = (swapchain_size.x - width) / 2;
+             const int y = (swapchain_size.y - height) / 2;
+ 
+-            const float scale_x = static_cast<float>(width) / static_cast<float>(common::max(1, size.x));
+-            const float scale_y = static_cast<float>(height) / static_cast<float>(common::max(1, size.y));
+-            scr->set_native_scale_factor(symsys->get_graphics_driver(), scale_x, scale_y);
++            // The phone's screen stays at its own size, and only this copy to the swapchain scales (the software
++            // driver's row blit samples the nearest pixel cheaply). A native scale above 1, as the Qt and Android
++            // frontends set for their GPUs, would have the window server draw everything into a larger bitmap: every
++            // one of the game's draws a scaled one.
++            scr->set_native_scale_factor(symsys->get_graphics_driver(), 1.0f, 1.0f);
+ 
+             scr->absolute_pos.x = x;
+             scr->absolute_pos.y = y;
+@@ -456,6 +458,14 @@ namespace eka2l1::funkey {
+             common::set_thread_priority(common::thread_priority_high);
+ 
+             while (!should_emu_quit) {
++                // The menu is open: no guest code runs until it closes or the emulator stops (the system's own
++                // pause would have the loop return at once, and this thread spin).
++                if (emulation_paused) {
++                    std::unique_lock<std::mutex> guard(pause_lock);
++                    pause_cv.wait(guard, [this]() { return !emulation_paused || should_emu_quit; });
++                    continue;
++                }
++
+                 symsys->loop();
+ 
+                 if (symsys->should_exit()) {
+@@ -465,10 +475,43 @@ namespace eka2l1::funkey {
+         });
+     }
+ 
++    void emulator::pause_emulation() {
++        {
++            const std::lock_guard<std::mutex> guard(pause_lock);
++            emulation_paused = true;
++        }
++
++        // Waits for the slice of guest code being run to end (the OS thread is woken if it sleeps in the
++        // scheduler), then stops the guest's timers and its clock.
++        if (symsys) {
++            symsys->pause();
++        }
++    }
++
++    void emulator::resume_emulation() {
++        if (symsys) {
++            symsys->unpause();
++        }
++
++        {
++            const std::lock_guard<std::mutex> guard(pause_lock);
++            emulation_paused = false;
++        }
++
++        pause_cv.notify_all();
++    }
++
+     // With every guest thread waiting (on a timer, a request, a screen update), the OS thread sleeps in the kernel's
+     // scheduler until one of them is woken, and a quit goes unseen. Waking the scheduler sends the OS thread back
+     // round its loop, as the Qt frontend's kill does; the wake is kept if the OS thread is not asleep yet.
+     void emulator::wake_os_thread() {
++        // Paused, it waits for the menu to close: woken too, it sees the quit (set before this is called). The lock
++        // makes sure it is either waiting already or has yet to look.
++        {
++            const std::lock_guard<std::mutex> guard(pause_lock);
++        }
++        pause_cv.notify_all();
++
+         kernel_system *kern = symsys ? symsys->get_kernel_system() : nullptr;
+ 
+         if (kern) {
+diff --git a/src/emu/funkey/src/text.cpp b/src/emu/funkey/src/text.cpp
+new file mode 100644
+index 000000000..038507658
+--- /dev/null
++++ b/src/emu/funkey/src/text.cpp
+@@ -0,0 +1,338 @@
++/*
++ * Copyright (c) 2026 EKA2L1 Team.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * This file is part of EKA2L1 project.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++// Text for the menu. See text.h; from my other FunKey S projects.
++
++#include <funkey/text.h>
++
++#include <common/log.h>
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++#include <climits>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++// The font server builds stb_truetype too, with its symbols exported: this copy is static.
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wunused-function"
++#pragma GCC diagnostic ignored "-Wsign-compare"
++#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
++#define STB_TRUETYPE_IMPLEMENTATION
++#define STBTT_STATIC
++#include <stb/stb_truetype.h>
++#include "font8x8_basic.h"
++#pragma GCC diagnostic pop
++
++namespace eka2l1::funkey {
++    namespace {
++        constexpr const char *FONT_DIR = "/usr/games/menu_resources";
++        constexpr int FIRST_CHAR = 32;
++        constexpr int CHARS = 95; // ASCII 32-126; others are drawn as '?'
++
++        enum { FILE_BOLD, FILE_REGULAR, FILE_COUNT };
++
++        struct font_spec {
++            int file;
++            float px; // to the em, as SDL_ttf's point size at its 72 dpi
++            int scale_8x8;
++        };
++
++        constexpr font_spec font_specs[FONT_COUNT] = {
++            { FILE_BOLD, 22, 2 }, // FONT_TITLE
++            { FILE_BOLD, 16, 1 }, // FONT_INFO
++            { FILE_REGULAR, 13, 1 }, // FONT_SMALL
++        };
++
++        constexpr const char *file_names[FILE_COUNT] = { "OpenSans-Bold.ttf", "OpenSans-Regular.ttf" };
++
++        struct glyph {
++            unsigned char *bits; // w x h coverage, 0-255
++            int w, h, x, y; // the box from the pen position on the baseline
++            int advance;
++            int done;
++        };
++
++        struct font {
++            stbtt_fontinfo info;
++            float scale;
++            int ascent, height;
++            glyph glyphs[CHARS];
++        };
++
++        struct text_state {
++            int state; // 0: not open; 1: the TTF fonts; -1: the built-in one
++            struct {
++                void *data;
++                std::size_t size;
++            } files[FILE_COUNT];
++            font fonts[FONT_COUNT];
++        };
++
++        text_state t;
++
++        void *map_file(const char *path, std::size_t *size) {
++            struct stat st;
++            const int fd = open(path, O_RDONLY | O_CLOEXEC);
++            if (fd < 0) {
++                return nullptr;
++            }
++
++            if ((fstat(fd, &st) != 0) || (st.st_size <= 0)) {
++                close(fd);
++                return nullptr;
++            }
++
++            void *data = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
++            close(fd);
++
++            if (data == MAP_FAILED) {
++                return nullptr;
++            }
++
++            *size = st.st_size;
++            return data;
++        }
++
++        void unmap_files() {
++            for (int i = 0; i < FILE_COUNT; i++) {
++                if (t.files[i].data) {
++                    munmap(t.files[i].data, t.files[i].size);
++                }
++
++                t.files[i].data = nullptr;
++            }
++        }
++
++        int open_ttf() {
++            const char *dir = std::getenv("FUNKEY_MENU_FONTS");
++            char path[PATH_MAX];
++
++            if (!dir || (dir[0] == '\0')) {
++                dir = FONT_DIR;
++            }
++
++            for (int i = 0; i < FILE_COUNT; i++) {
++                std::snprintf(path, sizeof(path), "%s/%s", dir, file_names[i]);
++                t.files[i].data = map_file(path, &t.files[i].size);
++
++                if (!t.files[i].data) {
++                    LOG_INFO(FRONTEND_CMDLINE, "Menu: no font {}, using the built-in one", path);
++                    unmap_files();
++                    return -1;
++                }
++            }
++
++            for (int i = 0; i < FONT_COUNT; i++) {
++                font *f = &t.fonts[i];
++                const unsigned char *data = static_cast<const unsigned char *>(t.files[font_specs[i].file].data);
++                int ascent = 0, descent = 0, gap = 0;
++
++                if (!stbtt_InitFont(&f->info, data, stbtt_GetFontOffsetForIndex(data, 0))) {
++                    LOG_WARN(FRONTEND_CMDLINE, "Menu: cannot read the font {}/{}, using the built-in one", dir,
++                        file_names[font_specs[i].file]);
++                    unmap_files();
++                    return -1;
++                }
++
++                // SDL_ttf: the em at the point size; ascent and descent rounded up (the descent is negative), and a
++                // row for the baseline.
++                f->scale = stbtt_ScaleForMappingEmToPixels(&f->info, font_specs[i].px);
++                stbtt_GetFontVMetrics(&f->info, &ascent, &descent, &gap);
++                f->ascent = static_cast<int>(std::ceil(ascent * f->scale));
++                f->height = f->ascent - static_cast<int>(std::ceil(descent * f->scale)) + 1;
++            }
++
++            return 0;
++        }
++
++        int char_index(const char c) {
++            const unsigned char u = static_cast<unsigned char>(c);
++            return ((u >= FIRST_CHAR) && (u < FIRST_CHAR + CHARS)) ? u - FIRST_CHAR : '?' - FIRST_CHAR;
++        }
++
++        glyph *glyph_of(font *f, const int index) {
++            glyph *g = &f->glyphs[index];
++
++            if (!g->done) {
++                const int cp = FIRST_CHAR + index;
++                int advance = 0, lsb = 0;
++
++                stbtt_GetCodepointHMetrics(&f->info, cp, &advance, &lsb);
++
++                // SDL_ttf's hinted glyphs advance by whole pixels
++                g->advance = static_cast<int>(std::lround(advance * f->scale));
++                g->bits = stbtt_GetCodepointBitmap(&f->info, f->scale, f->scale, cp, &g->w, &g->h, &g->x, &g->y);
++
++                if (!g->bits) {
++                    g->w = g->h = 0;
++                }
++
++                g->done = 1;
++            }
++
++            return g;
++        }
++
++        // What SDL_ttf adds between two characters: the font's 'kern' table only (FreeType's FT_Get_Kerning), in
++        // whole pixels.
++        int kerning(font *f, const int prev, const int index) {
++            if ((prev < 0) || !f->info.kern) {
++                return 0;
++            }
++
++            const int g1 = stbtt_FindGlyphIndex(&f->info, FIRST_CHAR + prev);
++            const int g2 = stbtt_FindGlyphIndex(&f->info, FIRST_CHAR + index);
++
++            return static_cast<int>(std::lround(stbtt__GetGlyphKernInfoAdvance(&f->info, g1, g2) * f->scale));
++        }
++
++        void draw_8x8(std::uint16_t *px, const int stride, const int w, const int h, const int scale, int x,
++            const int y, const char *s, const std::uint32_t rgb) {
++            for (; *s; s++, x += 8 * scale) {
++                const unsigned char *rows = font8x8_basic[FIRST_CHAR + char_index(*s)];
++
++                for (int row = 0; row < 8 * scale; row++) {
++                    const int py = y + row;
++                    if ((py < 0) || (py >= h)) {
++                        continue;
++                    }
++
++                    for (int col = 0; col < 8 * scale; col++) {
++                        const int pxx = x + col;
++                        if ((pxx >= 0) && (pxx < w) && ((rows[row / scale] >> (col / scale)) & 1)) {
++                            px[py * stride + pxx] = text_blend(px[py * stride + pxx], rgb, 255);
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    int text_open() {
++        if (t.state == 0) {
++            t.state = (open_ttf() == 0) ? 1 : -1;
++        }
++
++        return (t.state > 0) ? 0 : -1;
++    }
++
++    void text_close() {
++        for (int i = 0; i < FONT_COUNT; i++) {
++            for (int c = 0; c < CHARS; c++) {
++                std::free(t.fonts[i].glyphs[c].bits);
++                std::memset(&t.fonts[i].glyphs[c], 0, sizeof(glyph));
++            }
++        }
++
++        unmap_files();
++        t.state = 0;
++    }
++
++    int text_height(const text_font font) {
++        text_open();
++        return (t.state > 0) ? t.fonts[font].height : 8 * font_specs[font].scale_8x8;
++    }
++
++    int text_width(const text_font font, const char *s) {
++        int pen = 0, right = 0, prev = -1;
++        text_open();
++
++        if (t.state < 0) {
++            return static_cast<int>(std::strlen(s)) * 8 * font_specs[font].scale_8x8;
++        }
++
++        struct font *f = &t.fonts[font];
++
++        for (; *s; s++) {
++            const int index = char_index(*s);
++            glyph *g = glyph_of(f, index);
++
++            pen += kerning(f, prev, index);
++            if ((g->w > 0) && (pen + g->x + g->w > right)) {
++                right = pen + g->x + g->w;
++            }
++
++            pen += g->advance;
++            prev = index;
++        }
++
++        return (pen > right) ? pen : right;
++    }
++
++    std::uint16_t text_blend(const std::uint16_t pixel, const std::uint32_t rgb, const int alpha) {
++        int r = pixel >> 11, g = (pixel >> 5) & 63, b = pixel & 31;
++        const int cr = (rgb >> 16) & 255, cg = (rgb >> 8) & 255, cb = rgb & 255;
++
++        r = (r << 3) | (r >> 2);
++        g = (g << 2) | (g >> 4);
++        b = (b << 3) | (b >> 2);
++        r = (r * (255 - alpha) + cr * alpha + 127) / 255;
++        g = (g * (255 - alpha) + cg * alpha + 127) / 255;
++        b = (b * (255 - alpha) + cb * alpha + 127) / 255;
++
++        return static_cast<std::uint16_t>(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
++    }
++
++    void text_draw(std::uint16_t *px, const int stride, const int w, const int h, const text_font font, int x,
++        const int y, const char *s, const std::uint32_t rgb) {
++        int prev = -1;
++        text_open();
++
++        if (t.state < 0) {
++            draw_8x8(px, stride, w, h, font_specs[font].scale_8x8, x, y, s, rgb);
++            return;
++        }
++
++        struct font *f = &t.fonts[font];
++        const int baseline = y + f->ascent;
++
++        for (; *s; s++) {
++            const int index = char_index(*s);
++            glyph *g = glyph_of(f, index);
++
++            x += kerning(f, prev, index);
++
++            for (int row = 0; row < g->h; row++) {
++                const int py = baseline + g->y + row;
++                if ((py < 0) || (py >= h)) {
++                    continue;
++                }
++
++                for (int col = 0; col < g->w; col++) {
++                    const int pxx = x + g->x + col;
++                    const int a = g->bits[row * g->w + col];
++
++                    if ((a != 0) && (pxx >= 0) && (pxx < w)) {
++                        px[py * stride + pxx] = text_blend(px[py * stride + pxx], rgb, a);
++                    }
++                }
++            }
++
++            x += g->advance;
++            prev = index;
++        }
++    }
++}

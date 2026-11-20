@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Thu, 29 Oct 2026 10:58:11 -0400
+Subject: [PATCH] FunKey frontend: timer events on the emulator's thread
+
+The FunKey has one core, so the frontend has the timer's events fired on
+the emulator's thread between runs of guest code instead of on a timer
+thread that preempts it. EKA2L1_TIMER_THREAD=1 keeps the timer thread.
+---
+ src/emu/funkey/src/state.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/emu/funkey/src/state.cpp b/src/emu/funkey/src/state.cpp
+index 07a15b2c9..d74108e01 100644
+--- a/src/emu/funkey/src/state.cpp
++++ b/src/emu/funkey/src/state.cpp
+@@ -114,6 +114,12 @@ namespace eka2l1::funkey {
+ 
+         app_settings = std::make_unique<config::app_settings>(&conf);
+ 
++        // One core: the timer's events fire on the emulator's thread between runs of guest code, instead of on a timer
++        // thread whose every wakeup preempted the guest code (EKA2L1_TIMER_THREAD=1 keeps the thread).
++        conf.timer_events_on_emulator_thread = (std::getenv("EKA2L1_TIMER_THREAD") == nullptr);
++        LOG_INFO(FRONTEND_CMDLINE, "Timer events: {}", conf.timer_events_on_emulator_thread ? "on the emulator's thread"
++            : "on a thread of their own");
++
+         system_create_components comp;
+         comp.audio_ = nullptr;
+         comp.graphics_ = nullptr;

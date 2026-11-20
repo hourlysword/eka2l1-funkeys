@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Mon, 26 Oct 2026 21:43:30 -0400
+Subject: [PATCH] FunKey: EKA2L1_FUNKEY, a headless build for GPU-less Linux
+ boards
+
+A build for the FunKey S (one Cortex-A7, 64 MB, no GPU, no window system):
+no Qt, no OpenGL backend or context, no SDL2, no FFmpeg, no LuaJIT, no
+tools or tests. The frontend in src/emu/funkey (a later commit) draws with
+the software graphics driver.
+
+- EKA2L1_FUNKEY: forces those options off and defines EKA2L1_FUNKEY=1 for
+  the sources; src/emu adds the funkey frontend in place of Qt's.
+- EKA2L1_ENABLE_FFMPEG: FFmpeg and its opencore-amr codec are built only
+  when on (the default everywhere but the FunKey). The audio player keeps
+  its built-in MIDI and PCM paths without it, as the iOS build already did.
+- src/external: no SDL2 lookup for the FunKey; dynarmic's submodule is not
+  needed by EKA2L1_CPU_DYNCOM_ONLY builds either.
+- drivers: no OpenGL sources, context or glad; the vibrator is the null
+  one; TLS certificate trust is a null version (no certificate store on
+  the console, and the games this build is for have no network).
+- The GL context code (context.cpp) moves into the OpenGL source set,
+  where it belongs.
+---
+ CMakeLists.txt                                | 28 +++++++++++++++++++
+ src/emu/CMakeLists.txt                        |  4 ++-
+ src/emu/drivers/CMakeLists.txt                | 24 +++++++++++++---
+ .../backend/graphics_driver_shared.cpp        |  2 +-
+ src/emu/drivers/src/hwrm/vibration.cpp        |  4 ++-
+ .../drivers/src/network/tls_trust_null.cpp    | 15 ++++++++++
+ src/external/CMakeLists.txt                   |  9 ++++--
+ 7 files changed, 76 insertions(+), 10 deletions(-)
+ create mode 100755 src/emu/drivers/src/network/tls_trust_null.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f34e54f1d..ca5b7e15f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -26,6 +26,19 @@ option(EKA2L1_BUILD_PATCH "Enable building Symbian's DLL patches using Symbian S
+ option(EKA2L1_ENABLE_DISCORD_RICH_PRESENCE "Enable support for Discord Rich Presence" OFF)
+ option(EKA2L1_ENABLE_QT_CAMERA "Build the desktop camera backend on Qt Multimedia" ON)
+ 
++# FunKey S, and any other GPU-less Linux board without a window system: no Qt, no OpenGL, no SDL2. The software
++# graphics driver draws, and the frontend in src/emu/funkey presents the picture and reads the keys itself.
++option(EKA2L1_FUNKEY "Build the FunKey S frontend: headless, software graphics driver, no Qt/GL/SDL2" OFF)
++
++# FFmpeg backs the audio player (MP3, AAC, AMR...) and video playback. It is a sub-build of its own; a target that
++# cannot run it yet keeps the built-in players (MIDI, PCM) and turns it off.
++if (EKA2L1_FUNKEY)
++    set(EKA2L1_ENABLE_FFMPEG_DEFAULT OFF)
++else()
++    set(EKA2L1_ENABLE_FFMPEG_DEFAULT ON)
++endif()
++option(EKA2L1_ENABLE_FFMPEG "Build FFmpeg audio/video support" ${EKA2L1_ENABLE_FFMPEG_DEFAULT})
++
+ # Runtime sanitizer for debugging builds: "address" (ASan, memory errors) or
+ # "thread" (TSan, data races and lock-order inversions). Empty disables both.
+ # They are mutually exclusive -- the shadow memory layouts conflict.
+@@ -88,6 +101,21 @@ if (EKA2L1_IOS)
+     message(STATUS "iOS build: tools/tests/vulkan/patch/dmg/discord forced OFF; scripting is native-patch only (no LuaJIT)")
+ endif()
+ 
++if (EKA2L1_FUNKEY)
++    set(EKA2L1_BUILD_TOOLS OFF CACHE BOOL "Disabled for the FunKey" FORCE)
++    set(EKA2L1_BUILD_TESTS OFF CACHE BOOL "Disabled for the FunKey" FORCE)
++    # The built-in native patches stay; LuaJIT would need its own cross-build and the console has no use for
++    # loading scripts.
++    set(EKA2L1_ENABLE_SCRIPTING_ABILITY ON CACHE BOOL "Native patches only on the FunKey" FORCE)
++    set(EKA2L1_SCRIPTING_LUA OFF CACHE BOOL "No LuaJIT on the FunKey" FORCE)
++    set(EKA2L1_BUILD_VULKAN_BACKEND OFF CACHE BOOL "Disabled for the FunKey" FORCE)
++    set(EKA2L1_BUILD_PATCH OFF CACHE BOOL "Disabled for the FunKey" FORCE)
++    set(EKA2L1_DEPLOY_DMG OFF CACHE BOOL "Disabled for the FunKey" FORCE)
++    set(EKA2L1_ENABLE_DISCORD_RICH_PRESENCE OFF CACHE BOOL "Disabled for the FunKey" FORCE)
++    set(EKA2L1_ENABLE_QT_CAMERA OFF CACHE BOOL "Disabled for the FunKey" FORCE)
++    add_compile_definitions(EKA2L1_FUNKEY=1)
++    message(STATUS "FunKey build: tools/tests/vulkan/patch/dmg/discord/qt-camera forced OFF; scripting is native-patch only (no LuaJIT); FFmpeg ${EKA2L1_ENABLE_FFMPEG}")
++endif()
+ 
+ set (CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+ set (ROOT ${CMAKE_CURRENT_SOURCE_DIR})
+diff --git a/src/emu/CMakeLists.txt b/src/emu/CMakeLists.txt
+index bb725a4ae..ec1f382e5 100644
+--- a/src/emu/CMakeLists.txt
++++ b/src/emu/CMakeLists.txt
+@@ -26,7 +26,7 @@ endif ()
+ # Qt Multimedia backs the desktop camera. It is optional -- a build without it
+ # keeps the null camera -- and is looked up here, the scope both drivers/ and
+ # qt/ inherit the imported target from.
+-if (EKA2L1_ENABLE_QT_CAMERA AND NOT ANDROID AND NOT EKA2L1_IOS)
++if (EKA2L1_ENABLE_QT_CAMERA AND NOT ANDROID AND NOT EKA2L1_IOS AND NOT EKA2L1_FUNKEY)
+     find_package(Qt6 COMPONENTS Multimedia QUIET)
+ 
+     if (NOT Qt6Multimedia_FOUND)
+@@ -58,6 +58,8 @@ if (ANDROID)
+     add_subdirectory(android/app/src/main/cpp)
+ elseif (EKA2L1_IOS)
+     add_subdirectory(ios)
++elseif (EKA2L1_FUNKEY)
++    add_subdirectory(funkey)
+ else()
+     add_subdirectory(qt)
+ endif()
+diff --git a/src/emu/drivers/CMakeLists.txt b/src/emu/drivers/CMakeLists.txt
+index 145072b16..782bfe67b 100644
+--- a/src/emu/drivers/CMakeLists.txt
++++ b/src/emu/drivers/CMakeLists.txt
+@@ -40,6 +40,8 @@ if (EKA2L1_HAVE_FFMPEG)
+ endif ()
+ 
+ # The OGL graphics backend was originally written against desktop GL via glad.
++# Not built for the FunKey: the console has no GPU, the software backend below draws.
++if (NOT EKA2L1_FUNKEY)
+ # On iOS we substitute ios_gl_loader.h for <glad/glad.h> in each ogl source
+ # and link OpenGLES.framework directly below — glad itself stays
+ # unbuilt.
+@@ -59,11 +61,14 @@ set(DRIVERS_OGL_SRC
+         src/graphics/backend/ogl/input_desc_ogl.cpp
+         src/graphics/backend/ogl/pvrt-dec.cpp
+         src/graphics/backend/ogl/texture_ogl.cpp
+-        src/graphics/backend/ogl/shader_ogl.cpp)
++        src/graphics/backend/ogl/shader_ogl.cpp
++        include/drivers/graphics/context.h
++        src/graphics/context.cpp)
+ if (EKA2L1_IOS)
+     list(APPEND DRIVERS_OGL_SRC
+         include/drivers/graphics/backend/ogl/ios_gl_loader.h)
+ endif ()
++endif ()
+ 
+ add_library(drivers
+         include/drivers/network/tls.h
+@@ -86,7 +91,6 @@ add_library(drivers
+         include/drivers/graphics/buffer.h
+         include/drivers/graphics/emu_window.h
+         include/drivers/graphics/fb.h
+-        include/drivers/graphics/context.h
+         include/drivers/graphics/graphics.h
+         include/drivers/graphics/input_desc.h
+         include/drivers/graphics/shader.h
+@@ -115,7 +119,6 @@ add_library(drivers
+         src/input/common.cpp
+         src/location/location.cpp
+         src/graphics/buffer.cpp
+-        src/graphics/context.cpp
+         src/graphics/fb.cpp
+         src/graphics/graphics.cpp
+         src/graphics/input_desc.cpp
+@@ -162,6 +165,11 @@ elseif (EKA2L1_IOS)
+         include/drivers/sensor/backend/ios/controller_motion.h
+         include/drivers/sensor/backend/ios/motion_override.h
+         src/sensor/backend/ios/sensor_ios.mm)
++elseif (EKA2L1_FUNKEY)
++    # No window and no game controller: the FunKey frontend reads the console's keys itself. The key name table
++    # is still wanted by the input mapping code.
++    target_sources(drivers PRIVATE
++        src/graphics/emu_window.cpp)
+ else()
+     target_sources(drivers PRIVATE
+         include/drivers/input/backend/emu_controller_sdl2.h
+@@ -225,6 +233,8 @@ elseif(ANDROID)
+         src/graphics/backend/context_egl_android.cpp
+         src/graphics/backend/context_egl_android.h
+     )
++elseif(EKA2L1_FUNKEY)
++    # No GL context: the software driver needs none.
+ else()
+     find_package(X11 REQUIRED)
+     find_package(OpenGL REQUIRED)
+@@ -265,6 +275,10 @@ elseif (WIN32)
+     target_link_libraries(drivers PRIVATE crypt32)
+ elseif (ANDROID)
+     target_sources(drivers PRIVATE src/network/tls_trust_android.cpp)
++elseif (EKA2L1_FUNKEY)
++    # No certificate store on the console: TLS connections are not trusted (the games this build is for have no
++    # network).
++    target_sources(drivers PRIVATE src/network/tls_trust_null.cpp)
+ else()
+     find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Network)
+     find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Network)
+@@ -292,6 +306,8 @@ if (EKA2L1_IOS)
+         "-framework CoreVideo"
+         "-framework CoreGraphics"
+         "-framework ImageIO")
++elseif (EKA2L1_FUNKEY)
++    target_link_libraries(drivers PRIVATE cubeb)
+ else()
+     target_link_libraries(drivers PRIVATE cubeb glad)
+ endif()
+@@ -301,7 +317,7 @@ if (EKA2L1_HAVE_FFMPEG)
+ endif()
+ if (ANDROID)
+     target_link_libraries(drivers PRIVATE android)
+-elseif (NOT EKA2L1_IOS)
++elseif (NOT EKA2L1_IOS AND NOT EKA2L1_FUNKEY)
+     target_link_libraries(drivers PRIVATE SDL2)
+ endif()
+ 
+diff --git a/src/emu/drivers/src/graphics/backend/graphics_driver_shared.cpp b/src/emu/drivers/src/graphics/backend/graphics_driver_shared.cpp
+index 6b2f06144..eee860bd5 100644
+--- a/src/emu/drivers/src/graphics/backend/graphics_driver_shared.cpp
++++ b/src/emu/drivers/src/graphics/backend/graphics_driver_shared.cpp
+@@ -30,7 +30,7 @@
+ #include <drivers/graphics/buffer.h>
+ #include <drivers/graphics/shader.h>
+ 
+-#if !EKA2L1_PLATFORM(IOS)
++#if !EKA2L1_PLATFORM(IOS) && !defined(EKA2L1_FUNKEY)
+ #include <glad/glad.h>
+ #endif
+ 
+diff --git a/src/emu/drivers/src/hwrm/vibration.cpp b/src/emu/drivers/src/hwrm/vibration.cpp
+index 9740a7b33..ee5f463f7 100644
+--- a/src/emu/drivers/src/hwrm/vibration.cpp
++++ b/src/emu/drivers/src/hwrm/vibration.cpp
+@@ -23,7 +23,7 @@
+ #include <drivers/hwrm/backend/vibration_jdk.h>
+ #elif EKA2L1_PLATFORM(IOS)
+ #include <drivers/hwrm/backend/vibration_ios.h>
+-#elif !EKA2L1_PLATFORM(IOS)
++#elif !EKA2L1_PLATFORM(IOS) && !defined(EKA2L1_FUNKEY)
+ #include <drivers/hwrm/backend/vibration_sdl2.h>
+ #endif
+ 
+@@ -33,6 +33,8 @@ namespace eka2l1::drivers::hwrm {
+         return std::make_unique<vibrator_jdk>();
+ #elif EKA2L1_PLATFORM(IOS)
+         return std::make_unique<vibrator_ios>();
++#elif defined(EKA2L1_FUNKEY)
++        return std::make_unique<vibrator_null>();
+ #else
+         return std::make_unique<vibrator_sdl2>();
+ #endif
+diff --git a/src/emu/drivers/src/network/tls_trust_null.cpp b/src/emu/drivers/src/network/tls_trust_null.cpp
+new file mode 100755
+index 000000000..ca48726a2
+--- /dev/null
++++ b/src/emu/drivers/src/network/tls_trust_null.cpp
+@@ -0,0 +1,15 @@
++// Copyright (c) 2026 EKA2L1 Team.
++// SPDX-License-Identifier: GPL-3.0-or-later
++//
++// Certificate trust for hosts without a system certificate store (the FunKey S build): no chain is trusted. The
++// Symbian games these builds target have no network use; a TLS connection fails its handshake rather than being
++// accepted blindly.
++#include "tls_trust.h"
++
++namespace eka2l1::drivers {
++    bool verify_system_certificate(const tls_certificate_chain &chain, const std::string &hostname) {
++        (void)chain;
++        (void)hostname;
++        return false;
++    }
++}
+diff --git a/src/external/CMakeLists.txt b/src/external/CMakeLists.txt
+index 879c5847f..b6d8ddffd 100644
+--- a/src/external/CMakeLists.txt
++++ b/src/external/CMakeLists.txt
+@@ -211,7 +211,8 @@ add_subdirectory(glm)
+ # Dynarmic: disable tests
+ option(DYNARMIC_TESTS "Enable dynarmic tests" OFF)
+ 
+-if (NOT ARCHITECTURE_ARM32 AND (NOT EKA2L1_IOS OR EKA2L1_IOS_DYNARMIC))
++# EKA2L1_CPU_DYNCOM_ONLY (src/emu/cpu) builds without dynarmic too, and then does not need its submodule.
++if (NOT ARCHITECTURE_ARM32 AND NOT EKA2L1_CPU_DYNCOM_ONLY AND (NOT EKA2L1_IOS OR EKA2L1_IOS_DYNARMIC))
+     # On iOS, dynarmic is only compiled when EKA2L1_IOS_DYNARMIC is set
+     # (simulator default, sideload-only device builds); App Store / TestFlight
+     # builds omit it entirely.
+@@ -262,6 +263,7 @@ add_library(xxHash STATIC xxHash/xxhash.c)
+ target_include_directories(xxHash PUBLIC xxHash)
+ 
+ ## opencore-amr: backs FFmpeg's libopencore_amrnb encoder.
++if (EKA2L1_ENABLE_FFMPEG)
+ set(OPENCORE_AMRNB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/opencore-amr/opencore/codecs_v2/audio/gsm_amr/amr_nb")
+ file(GLOB OPENCORE_AMRNB_SOURCES
+     "${OPENCORE_AMRNB_DIR}/dec/src/*.cpp" "${OPENCORE_AMRNB_DIR}/enc/src/*.cpp" "${OPENCORE_AMRNB_DIR}/common/src/*.cpp")
+@@ -297,6 +299,7 @@ else()
+     # The fixed-point codec shifts negative values by design; keep UBSan reports to code we maintain.
+     target_compile_options(opencore-amrnb PRIVATE -x c -w -fno-sanitize=undefined)
+ endif()
++endif()
+ 
+ if (BUILD_TOOLS)
+     find_package(LibClang QUIET)
+@@ -340,7 +343,7 @@ endif()
+ 
+ # FFMPEG
+ option(EKA2L1_IOS_ENABLE_FFMPEG "Build FFmpeg audio/video support on iOS" ON)
+-if(NOT EKA2L1_IOS OR EKA2L1_IOS_ENABLE_FFMPEG)
++if(EKA2L1_ENABLE_FFMPEG AND (NOT EKA2L1_IOS OR EKA2L1_IOS_ENABLE_FFMPEG))
+     add_subdirectory(ffmpeg)
+     set(EKA2L1_HAVE_FFMPEG ON CACHE INTERNAL "FFmpeg is available for this build" FORCE)
+ else()
+@@ -400,7 +403,7 @@ set (TSF_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR} CACHE INTERNAL "TSF include path")
+ 
+ # SDL2
+ # Can't believe in 2022 the official CMake can't still ship a FindSDL2 with the program...
+-if (NOT ANDROID AND NOT EKA2L1_IOS)
++if (NOT ANDROID AND NOT EKA2L1_IOS AND NOT EKA2L1_FUNKEY)
+     set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_CURRENT_SOURCE_DIR}/sdl2-cmake-scripts")
+ 
+     if(APPLE)

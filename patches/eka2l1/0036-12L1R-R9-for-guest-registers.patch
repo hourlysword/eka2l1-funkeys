@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Thu, 29 Oct 2026 03:23:01 -0400
+Subject: [PATCH] 12L1R: R9 for guest registers
+
+Recompiled code kept guest registers in seven host registers (R1-R6, R12);
+R9 was saved by the dispatcher and never used once patch 0028 took the TLB's
+address off it. It is now the eighth, taken last: callee-saved like R4-R6,
+so C++ calls keep it and the slow paths need not save it.
+EKA2L1_12L1R_NO_R9=1 leaves it out, for measurements.
+
+The console, outdoors: 12.6-12.8 frames a second without it, 12.8-13.1 with
+it; the main menu under qemu-arm 18.70 to 18.60 M instructions a frame; the
+pictures byte for byte the same.
+---
+ src/emu/cpu/include/cpu/12l1r/reg_loc.h | 6 ++++--
+ src/emu/cpu/src/12l1r/reg_cache.cpp     | 8 +++++++-
+ 2 files changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/src/emu/cpu/include/cpu/12l1r/reg_loc.h b/src/emu/cpu/include/cpu/12l1r/reg_loc.h
+index eab84b4f2..19483ae08 100644
+--- a/src/emu/cpu/include/cpu/12l1r/reg_loc.h
++++ b/src/emu/cpu/include/cpu/12l1r/reg_loc.h
+@@ -53,7 +53,6 @@ namespace eka2l1::arm::r12l1 {
+     };
+ 
+     static constexpr common::armgen::arm_reg CORE_STATE_REG = common::armgen::arm_reg::R10;
+-    static constexpr common::armgen::arm_reg TLB_ENTRIES_REG = common::armgen::arm_reg::R9;
+     static constexpr common::armgen::arm_reg CPSR_REG = common::armgen::R8;
+     static constexpr common::armgen::arm_reg TICKS_REG = common::armgen::R7;
+     static constexpr common::armgen::arm_reg ALWAYS_SCRATCH1 = common::armgen::arm_reg::R0;
+@@ -64,8 +63,11 @@ namespace eka2l1::arm::r12l1 {
+     // across a run whatever the register cache does.
+     static constexpr common::armgen::arm_reg STACK_HOST_REG = common::armgen::arm_reg::R11;
+ 
++    // The host registers guest registers live in, in the order they are taken. R9, last, was left unused (its old
++    // TLB base role went with patch 0028); like R4-R6 it is callee-saved, so C++ calls keep it and the slow paths need
++    // not save it. EKA2L1_12L1R_NO_R9=1 leaves it out (measurements).
+     static common::armgen::arm_reg ALLOCATEABLE_GPRS[] = {
+         common::armgen::R1, common::armgen::R2, common::armgen::R3, common::armgen::R4,
+-        common::armgen::R5, common::armgen::R6, common::armgen::R12
++        common::armgen::R5, common::armgen::R6, common::armgen::R12, common::armgen::R9
+     };
+ }
+\ No newline at end of file
+diff --git a/src/emu/cpu/src/12l1r/reg_cache.cpp b/src/emu/cpu/src/12l1r/reg_cache.cpp
+index 41a28945d..12fc9184f 100644
+--- a/src/emu/cpu/src/12l1r/reg_cache.cpp
++++ b/src/emu/cpu/src/12l1r/reg_cache.cpp
+@@ -23,6 +23,8 @@
+ 
+ #include <common/log.h>
+ 
++#include <cstdlib>
++
+ namespace eka2l1::arm::r12l1 {
+     // A lot of these code algorithm are heavily revised from PPSSPP. Thank you! <3 T_T
+     static std::uint32_t get_offset_to_reg_in_core_state(const std::uint32_t index) {
+@@ -209,8 +211,12 @@ namespace eka2l1::arm::r12l1 {
+     common::armgen::arm_reg reg_cache::allocate_or_spill(const std::uint32_t flags) {
+         time_++;
+ 
++        // R9, the list's last register, can be left out for measurements (reg_loc.h)
++        static const bool without_r9 = std::getenv("EKA2L1_12L1R_NO_R9") != nullptr;
++
+         const common::armgen::arm_reg *allocation_order = ALLOCATEABLE_GPRS;
+-        std::size_t allocation_order_length = sizeof(ALLOCATEABLE_GPRS) / sizeof(common::armgen::arm_reg);
++        std::size_t allocation_order_length = sizeof(ALLOCATEABLE_GPRS) / sizeof(common::armgen::arm_reg)
++            - (without_r9 ? 1 : 0);
+ 
+         guest_register_info *guest_rf_arr = guest_gpr_infos_;
+         host_register_info *host_rf_arr = host_gpr_infos_;

@@ -1,0 +1,487 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Thu, 29 Oct 2026 10:58:11 -0400
+Subject: [PATCH] Kernel: the timer's events can run on the emulator's thread
+
+ntimer fires its events on a thread of its own, which on a host with one
+core preempts the emulator's thread at every event, and often again on a
+lock: an event scheduled by the emulator's thread woke the timer thread
+while the scheduling still held the timer's lock and the event's, so the
+timer thread blocked on each in turn before it could go back to sleep. On
+the FunKey that was about 500 switches a second for 215 wakeups; the window
+server's screen redraws, run from the timer's callbacks, ran there too.
+
+With set_events_on_emulator_thread(true) (from config::state's
+timer_events_on_emulator_thread, not saved, for a frontend to set) no
+thread is started. The emulator's loop runs guest code for about as many
+instructions as fit before the next event is due, at the speed of the runs
+so far, fires the due events between runs without the kernel lock, and with
+every guest thread waiting sleeps until the next event. An event scheduled
+before all the others calls back instead of waking a thread: the kernel
+wakes the idle core or ends the run early.
+
+Either way the timer thread is now woken after the lock is released; the
+queue is kept in order by inserting each event where the stable sort after
+each push put it, instead of sorting after every push, pop and removal; and
+EKA2L1_TIMING_STATS also logs how late the events fire, and on the
+emulator's thread its runs and the guest code's speed.
+---
+ src/emu/config/include/config/config.h |   4 +
+ src/emu/kernel/include/kernel/timing.h |  67 +++++++++-
+ src/emu/kernel/src/kernel.cpp          |   8 ++
+ src/emu/kernel/src/scheduler.cpp       |  13 +-
+ src/emu/kernel/src/timing.cpp          | 178 +++++++++++++++++++++----
+ src/emu/system/src/epoc.cpp            |   9 +-
+ 6 files changed, 248 insertions(+), 31 deletions(-)
+
+diff --git a/src/emu/config/include/config/config.h b/src/emu/config/include/config/config.h
+index 72c1adfe4..dd5777189 100644
+--- a/src/emu/config/include/config/config.h
++++ b/src/emu/config/include/config/config.h
+@@ -152,6 +152,10 @@ namespace eka2l1::config {
+         std::atomic<bool> stepping{ false };
+         std::string rtos_level;
+ 
++        // Not an option in the file: the frontend's choice for its host. With one core, the timer's events are better
++        // fired on the emulator's thread between runs of guest code than on a timer thread that preempts it (ntimer).
++        bool timer_events_on_emulator_thread{ false };
++
+         bool ui_new_style{ true };
+         bool svg_icon_cache_reset{ false };
+         bool report_mmfdev_underflow{ false };
+diff --git a/src/emu/kernel/include/kernel/timing.h b/src/emu/kernel/include/kernel/timing.h
+index 38dd076dc..bf1c9a392 100644
+--- a/src/emu/kernel/include/kernel/timing.h
++++ b/src/emu/kernel/include/kernel/timing.h
+@@ -26,6 +26,7 @@
+ #include <cstdint>
+ #include <functional>
+ #include <mutex>
++#include <optional>
+ #include <thread>
+ #include <vector>
+ 
+@@ -84,16 +85,29 @@ namespace eka2l1 {
+         common::high_resolution_timer_period_guard res_guard_;
+         realtime_level acc_level_;
+ 
+-        // EKA2L1_TIMING_STATS: the timer thread's wakeups, the events fired and the schedulings that woke it, by event
+-        // type, logged every 5 s (counted under lock_, but for the wakeups)
++        // The events on the emulator's thread (set_events_on_emulator_thread): no timer thread
++        bool on_emulator_thread_ = false;
++        std::function<void()> new_earliest_callback_;
++        std::uint64_t run_start_us_ = 0;
++        double instructions_per_us_ = 20.0; ///< The guest code's speed, learnt from the runs
++
++        // EKA2L1_TIMING_STATS: the timer thread's wakeups (or the emulator thread's runs), the events fired, how late,
++        // and the schedulings that woke it (made an event the first due), by event type, logged every 5 s (counted
++        // under lock_, but for the wakeups and runs)
+         bool stats_ = false;
+         std::uint64_t stats_wakeups_ = 0;
++        std::uint64_t stats_runs_ = 0;
++        std::uint64_t stats_cut_runs_ = 0;
++        std::uint64_t stats_late_sum_ = 0;
++        std::uint64_t stats_late_max_ = 0;
++        std::uint64_t stats_late_count_ = 0;
+         std::uint64_t stats_since_ = 0;
+         std::vector<std::uint32_t> stats_fired_;
+         std::vector<std::uint32_t> stats_woken_;
+ 
+         void stats_count(std::vector<std::uint32_t> &counts, const int event_type);
+         void stats_wakeup();
++        void stats_log(const std::uint64_t now);
+ 
+     protected:
+         void loop();
+@@ -105,6 +119,55 @@ namespace eka2l1 {
+ 
+         void reset();
+ 
++        /**
++         * @brief Fire the events on the emulator's thread, with no timer thread of their own.
++         *
++         * Set before reset(), which then starts no thread. The emulator's loop runs guest code for about as many
++         * instructions as fit before the next event is due (run_budget(), after_run()), fires the due events between
++         * runs (fire_due_events()), and with every guest thread waiting sleeps until the next one (idle_wait_us()).
++         * For a host with one core, where each wakeup of the timer thread preempted the guest code, often more than
++         * once on the locks it takes.
++         */
++        void set_events_on_emulator_thread(const bool on);
++
++        bool events_on_emulator_thread() const {
++            return on_emulator_thread_;
++        }
++
++        /**
++         * @brief Set what to call when an event is scheduled that is due before all the others (outside the lock).
++         *
++         * With the events on the emulator's thread, this has to wake that thread if it is idle, or end its run of
++         * guest code early: the run's length was set by the event that was first before.
++         */
++        void set_new_earliest_callback(std::function<void()> callback);
++
++        /**
++         * @brief The number of guest instructions to run next, at most max_instructions.
++         *
++         * With the events on the emulator's thread: about as many as fit before the next event, at the speed of the
++         * runs so far. Otherwise max_instructions.
++         */
++        std::uint32_t run_budget(const std::uint32_t max_instructions);
++
++        /**
++         * @brief After a run given by run_budget(): the guest code's speed is learnt from it.
++         */
++        void after_run(const std::uint32_t instructions_executed);
++
++        /**
++         * @brief Fire the events that are due, with the events on the emulator's thread (else nothing).
++         *
++         * Called from the emulator's loop between runs, without the kernel lock: the callbacks take it.
++         */
++        void fire_due_events();
++
++        /**
++         * @brief How long an idle emulator thread may sleep: until the next event is due (0: it is due), or nullopt
++         *        to sleep until woken (no event, or the events have their own thread).
++         */
++        std::optional<std::uint64_t> idle_wait_us();
++
+         /**
+          * @brief Stop the timer thread and drop all pending events.
+          *
+diff --git a/src/emu/kernel/src/kernel.cpp b/src/emu/kernel/src/kernel.cpp
+index 18fc23110..271290a6d 100644
+--- a/src/emu/kernel/src/kernel.cpp
++++ b/src/emu/kernel/src/kernel.cpp
+@@ -106,6 +106,7 @@ namespace eka2l1 {
+     void kernel_system::wipeout() {
+         wiping_ = true;
+         timing_->remove_event(realtime_ipc_signal_evt_);
++        timing_->set_new_earliest_callback(nullptr);
+ 
+ #define OBJECT_CONTAINER_CLEANUP(container) \
+     for (auto &obj : container) {           \
+@@ -189,6 +190,13 @@ namespace eka2l1 {
+         // Instantiate btrace
+         btrace_inst_ = std::make_unique<kernel::btrace>(this, io_);
+ 
++        // With the timer's events on the emulator's thread, an event that is now the first due wakes that thread if it
++        // is idle, or ends its run of guest code early: the run's length was set by the event that was first before
++        timing_->set_new_earliest_callback([this]() {
++            stop_cores_idling();
++            prepare_reschedule();
++        });
++
+         // Create real time IPC event
+         realtime_ipc_signal_evt_ = timing_->register_event("RealTimeIpc", [this](std::uint64_t userdata, std::uint64_t cycles_late) {
+             kernel::thread *thr = get_by_id<kernel::thread>(static_cast<kernel::uid>(userdata));
+diff --git a/src/emu/kernel/src/scheduler.cpp b/src/emu/kernel/src/scheduler.cpp
+index 152092efe..7da5474d0 100644
+--- a/src/emu/kernel/src/scheduler.cpp
++++ b/src/emu/kernel/src/scheduler.cpp
+@@ -130,7 +130,18 @@ namespace eka2l1::kernel {
+             // Let free access to kernel now
+             if (kern->should_core_idle_when_inactive()) {
+                 kern->unlock();
+-                idle_event.wait();
++
++                // With the timer's events on this thread, the sleep ends when the next one is due: the loop fires
++                // it. One due within the timer thread's own spin margin is waited for awake.
++                static constexpr std::uint64_t IDLE_SPIN_US = 32;
++                const std::optional<std::uint64_t> wait_us = timing->idle_wait_us();
++
++                if (!wait_us.has_value()) {
++                    idle_event.wait();
++                } else if (wait_us.value() > IDLE_SPIN_US) {
++                    idle_event.wait_for(wait_us.value());
++                }
++
+                 kern->lock();
+             }
+         }
+diff --git a/src/emu/kernel/src/timing.cpp b/src/emu/kernel/src/timing.cpp
+index ff9d4996d..4d28214c3 100644
+--- a/src/emu/kernel/src/timing.cpp
++++ b/src/emu/kernel/src/timing.cpp
+@@ -57,8 +57,10 @@ namespace eka2l1 {
+ 
+     void ntimer::stats_wakeup() {
+         stats_wakeups_++;
++        stats_log(teletimer_->microseconds());
++    }
+ 
+-        const std::uint64_t now = common::get_current_utc_time_in_microseconds_since_epoch();
++    void ntimer::stats_log(const std::uint64_t now) {
+         if (stats_since_ == 0) {
+             stats_since_ = now;
+             return;
+@@ -70,6 +72,8 @@ namespace eka2l1 {
+ 
+         const double seconds = static_cast<double>(now - stats_since_) / 1000000.0;
+         std::string line;
++        double late_average_ms = 0.0;
++        double late_max_ms = 0.0;
+         {
+             const std::lock_guard<std::mutex> guard(lock_);
+             for (std::size_t i = 0; i < event_types_.size(); i++) {
+@@ -80,12 +84,30 @@ namespace eka2l1 {
+                 }
+             }
+ 
++            if (stats_late_count_) {
++                late_average_ms = static_cast<double>(stats_late_sum_) / static_cast<double>(stats_late_count_) / 1000.0;
++                late_max_ms = static_cast<double>(stats_late_max_) / 1000.0;
++            }
++
+             stats_fired_.assign(stats_fired_.size(), 0);
+             stats_woken_.assign(stats_woken_.size(), 0);
++            stats_late_sum_ = 0;
++            stats_late_max_ = 0;
++            stats_late_count_ = 0;
++        }
++
++        if (on_emulator_thread_) {
++            LOG_INFO(KERNEL, "Timer on the emulator's thread: {:.0f} runs/s, {:.0f} cut short for an event, guest code at "
++                "{:.0f} M instructions/s; events {:.2f} ms late on average, {:.1f} at most; fired/made first a second:{}",
++                stats_runs_ / seconds, stats_cut_runs_ / seconds, instructions_per_us_, late_average_ms, late_max_ms, line);
++        } else {
++            LOG_INFO(KERNEL, "Timer: {:.0f} wakeups/s; events {:.2f} ms late on average, {:.1f} at most; fired/wakes "
++                "asked a second:{}", stats_wakeups_ / seconds, late_average_ms, late_max_ms, line);
+         }
+ 
+-        LOG_INFO(KERNEL, "Timer: {:.0f} wakeups/s; events fired/wakes asked a second:{}", stats_wakeups_ / seconds, line);
+         stats_wakeups_ = 0;
++        stats_runs_ = 0;
++        stats_cut_runs_ = 0;
+         stats_since_ = now;
+     }
+ 
+@@ -130,9 +152,96 @@ namespace eka2l1 {
+         // start_ from the previous run.
+         teletimer_->start();
+ 
+-        timer_thread_ = std::make_unique<std::thread>([this]() {
+-            loop();
+-        });
++        // With the events on the emulator's thread, nothing else runs them
++        if (!on_emulator_thread_) {
++            timer_thread_ = std::make_unique<std::thread>([this]() {
++                loop();
++            });
++        }
++    }
++
++    void ntimer::set_events_on_emulator_thread(const bool on) {
++        on_emulator_thread_ = on;
++    }
++
++    void ntimer::set_new_earliest_callback(std::function<void()> callback) {
++        const std::lock_guard<std::mutex> guard(lock_);
++        new_earliest_callback_ = std::move(callback);
++    }
++
++    // The fewest guest instructions a run is given, even with an event due already (a run ends after a whole block)
++    static constexpr std::uint32_t MIN_RUN_INSTRUCTIONS = 256;
++
++    std::uint32_t ntimer::run_budget(const std::uint32_t max_instructions) {
++        if (!on_emulator_thread_) {
++            return max_instructions;
++        }
++
++        const std::uint64_t now = teletimer_->microseconds();
++        run_start_us_ = now;
++
++        std::uint64_t next = 0;
++        {
++            const std::lock_guard<std::mutex> guard(lock_);
++            if (events_.empty()) {
++                return max_instructions;
++            }
++
++            next = events_.back().event_time;
++        }
++
++        const double fit = (next > now) ? static_cast<double>(next - now) * instructions_per_us_ : 0.0;
++        if (fit >= static_cast<double>(max_instructions)) {
++            return max_instructions;
++        }
++
++        if (stats_) {
++            stats_cut_runs_++;
++        }
++
++        return std::min(max_instructions, std::max(MIN_RUN_INSTRUCTIONS, static_cast<std::uint32_t>(fit)));
++    }
++
++    void ntimer::after_run(const std::uint32_t instructions_executed) {
++        if (!on_emulator_thread_) {
++            return;
++        }
++
++        const std::uint64_t now = teletimer_->microseconds();
++
++        // The speed includes the HLE calls made and any time other host threads took meanwhile: both slow it, so the
++        // runs end before the next event rather than after
++        if ((instructions_executed > 0) && (now > run_start_us_)) {
++            const double rate = static_cast<double>(instructions_executed) / static_cast<double>(now - run_start_us_);
++            instructions_per_us_ = std::clamp(instructions_per_us_ + (rate - instructions_per_us_) / 8.0, 0.5, 2000.0);
++        }
++
++        if (stats_) {
++            stats_runs_++;
++            stats_log(now);
++        }
++    }
++
++    void ntimer::fire_due_events() {
++        if (on_emulator_thread_) {
++            advance();
++        }
++    }
++
++    std::optional<std::uint64_t> ntimer::idle_wait_us() {
++        if (!on_emulator_thread_) {
++            return std::nullopt;
++        }
++
++        const std::lock_guard<std::mutex> guard(lock_);
++        if (events_.empty()) {
++            return std::nullopt;
++        }
++
++        const std::uint64_t now = teletimer_->microseconds();
++        const std::uint64_t next = events_.back().event_time;
++
++        return (next > now) ? (next - now) : 0;
+     }
+ 
+     void ntimer::set_realtime_level(const realtime_level lvl) {
+@@ -207,16 +316,18 @@ namespace eka2l1 {
+         std::uint64_t global_timer = teletimer_->microseconds();
+ 
+         while (!events_.empty() && events_.back().event_time <= global_timer) {
++            // The rest stays in order (latest first)
+             event evt = std::move(events_.back());
+             events_.pop_back();
+ 
+             if (stats_) {
+                 stats_count(stats_fired_, evt.event_type);
+-            }
+ 
+-            std::stable_sort(events_.begin(), events_.end(), [](const event &lhs, const event &rhs) {
+-                return lhs.event_time > rhs.event_time;
+-            });
++                const std::uint64_t late = global_timer - evt.event_time;
++                stats_late_sum_ += late;
++                stats_late_max_ = std::max(stats_late_max_, late);
++                stats_late_count_++;
++            }
+ 
+             unq.unlock();
+ 
+@@ -240,27 +351,44 @@ namespace eka2l1 {
+     }
+ 
+     void ntimer::schedule_event_at(std::uint64_t deadline, int event_type, std::uint64_t userdata) {
+-        const std::lock_guard<std::mutex> guard(lock_);
++        bool should_nof = false;
++        std::function<void()> on_new_earliest;
+ 
+-        event evt;
++        {
++            const std::lock_guard<std::mutex> guard(lock_);
+ 
+-        evt.event_time = deadline;
+-        evt.event_type = event_type;
+-        evt.event_user_data = userdata;
++            event evt;
+ 
+-        bool should_nof = (events_.empty()) || (events_.back().event_time > evt.event_time);
+-        events_.push_back(evt);
++            evt.event_time = deadline;
++            evt.event_type = event_type;
++            evt.event_user_data = userdata;
+ 
+-        std::stable_sort(events_.begin(), events_.end(), [](const event &lhs, const event &rhs) {
+-            return lhs.event_time > rhs.event_time;
+-        });
++            should_nof = (events_.empty()) || (events_.back().event_time > evt.event_time);
+ 
+-        if (should_nof) {
+-            if (stats_) {
++            // In order, latest first, where a stable sort after each push put it: after the events due at the same
++            // time, so that of those the last scheduled fires first
++            events_.insert(std::upper_bound(events_.begin(), events_.end(), evt, [](const event &lhs, const event &rhs) {
++                return lhs.event_time > rhs.event_time;
++            }), evt);
++
++            if (should_nof && stats_) {
+                 stats_count(stats_woken_, event_type);
+             }
+ 
+-            new_event_evt_.set();
++            if (should_nof && on_emulator_thread_) {
++                on_new_earliest = new_earliest_callback_;
++            }
++        }
++
++        // Outside the lock: the thread woken takes it first thing (on one core, a switch to it and straight back)
++        if (should_nof) {
++            if (on_emulator_thread_) {
++                if (on_new_earliest) {
++                    on_new_earliest();
++                }
++            } else {
++                new_event_evt_.set();
++            }
+         }
+     }
+ 
+@@ -271,12 +399,8 @@ namespace eka2l1 {
+             [&](auto evt) { return (evt.event_type == event_type) && (evt.event_user_data == userdata); });
+ 
+         if (res != events_.end()) {
++            // The rest stays in order
+             events_.erase(res);
+-
+-            std::stable_sort(events_.begin(), events_.end(), [](const event &lhs, const event &rhs) {
+-                return lhs.event_time > rhs.event_time;
+-            });
+-
+             return true;
+         }
+ 
+diff --git a/src/emu/system/src/epoc.cpp b/src/emu/system/src/epoc.cpp
+index fb5faafe8..8d03df21c 100644
+--- a/src/emu/system/src/epoc.cpp
++++ b/src/emu/system/src/epoc.cpp
+@@ -640,6 +640,7 @@ namespace eka2l1 {
+         // Initialize all the system that doesn't depend on others first
+         timing_ = std::make_unique<ntimer>(DEFAULT_CPU_HZ);
+         timing_->set_realtime_level(get_realtime_level_from_string(conf_->rtos_level.c_str()));
++        timing_->set_events_on_emulator_thread(conf_->timer_events_on_emulator_thread);
+ 
+         file_system_inst physical_fs = create_physical_filesystem(epocver::epoc94, "");
+         physical_fs_id_ = io_->add_filesystem(physical_fs);
+@@ -794,7 +795,9 @@ namespace eka2l1 {
+ 
+         if (to_run != nullptr) {
+             if (!should_step) {
+-                cpu->run(to_run->get_remaining_screenticks());
++                // With the timer's events on this thread, the run is about as long as fits before the next one is due
++                cpu->run(timing_->run_budget(static_cast<std::uint32_t>(to_run->get_remaining_screenticks())));
++                timing_->after_run(cpu->get_num_instruction_executed());
+             } else {
+                 cpu->step();
+ 
+@@ -807,6 +810,10 @@ namespace eka2l1 {
+             to_run->add_ticks(cpu->get_num_instruction_executed());
+         }
+ 
++        // The timer's events that are due, if this thread runs them: between runs, without the kernel lock (the
++        // callbacks take it), before the reschedule that lets a thread they woke run
++        timing_->fire_due_events();
++
+         if (!kern_->should_terminate()) {
+             kern_->reschedule();
+         } else {

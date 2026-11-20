@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Thu, 29 Oct 2026 17:50:21 -0400
+Subject: [PATCH] Window server: a client slower than the screen goes on at
+ once
+
+Since window updates are composited on the next frame boundary
+(b41fa0bb6), every update also makes the drawing thread sleep until that
+boundary: the frame limit, which holds a client that draws faster than the
+screen refreshes to the refresh rate. A client slower than that is held
+back for nothing, half a refresh interval a frame on average, and on a slow
+host that is time with nothing to run: on the FunKey, where a game draws 13
+frames a second, about 8 ms of each 75.
+
+With config::state's pace_only_fast_window_clients (not saved, for a
+frontend to set), the drawer waits only when it took less than a frame
+interval since it went on after its last update. A slower one goes on at
+once; its update is still composited on the next boundary, so updates that
+land in one interval still coalesce, and the flash of an intermediate frame
+that b41fa0bb6 fixed stays fixed (the second of two quick updates waits as
+before).
+
+Leaving the update for the boundary is safe for the content: a bitmap drawn
+into a window is uploaded when the command comes
+(canvas_base::add_draw_command) and the composite draws that copy, so the
+client may draw its next frame into the bitmap meanwhile. With direct
+screen access on the screen the drawer still waits, since the composite
+also copies the screen back into the buffer such a client draws into.
+---
+ src/emu/config/include/config/config.h        |  5 ++++
+ .../include/services/window/classes/winuser.h |  4 +++
+ .../services/src/window/classes/winuser.cpp   | 28 +++++++++++++++++--
+ 3 files changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/src/emu/config/include/config/config.h b/src/emu/config/include/config/config.h
+index dd5777189..afc6660ba 100644
+--- a/src/emu/config/include/config/config.h
++++ b/src/emu/config/include/config/config.h
+@@ -156,6 +156,11 @@ namespace eka2l1::config {
+         // fired on the emulator's thread between runs of guest code than on a timer thread that preempts it (ntimer).
+         bool timer_events_on_emulator_thread{ false };
+ 
++        // Not an option in the file: the frontend's choice for a slow host. After a window update the client waits
++        // for the next composite (the frame limit) only when it draws faster than the screen refreshes; a slower one
++        // goes on at once, and its update is still composited on the next frame boundary.
++        bool pace_only_fast_window_clients{ false };
++
+         bool ui_new_style{ true };
+         bool svg_icon_cache_reset{ false };
+         bool report_mmfdev_underflow{ false };
+diff --git a/src/emu/services/include/services/window/classes/winuser.h b/src/emu/services/include/services/window/classes/winuser.h
+index 8b48fa0b5..b554c1a8b 100644
+--- a/src/emu/services/include/services/window/classes/winuser.h
++++ b/src/emu/services/include/services/window/classes/winuser.h
+@@ -104,6 +104,10 @@ namespace eka2l1::epoc {
+         std::uint64_t last_fps_sync_;
+         std::uint64_t fps_count_;
+ 
++        // When the client went on after its last update, after any wait for the composite: its own time for a frame
++        // counts from here.
++        std::uint64_t client_resumed_;
++
+         bool in_visibility_delay_report_;
+ 
+         // NOTE: If you ever want to access this and call a function that can directly affect this list elements, copy it first
+diff --git a/src/emu/services/src/window/classes/winuser.cpp b/src/emu/services/src/window/classes/winuser.cpp
+index f427ba62f..22623f886 100644
+--- a/src/emu/services/src/window/classes/winuser.cpp
++++ b/src/emu/services/src/window/classes/winuser.cpp
+@@ -80,6 +80,7 @@ namespace eka2l1::epoc {
+         , last_draw_(0)
+         , last_fps_sync_(0)
+         , fps_count_(0)
++        , client_resumed_(0)
+         , in_visibility_delay_report_(false) {
+         set_initial_state();
+ 
+@@ -611,6 +612,29 @@ namespace eka2l1::epoc {
+             const std::uint64_t wait_time = next_frame_boundary - crr;
+             last_draw_ = next_frame_boundary;
+ 
++            // The drawer waits for the composite, which caps it at the refresh rate. A client that took a whole
++            // frame interval or more since it went on after its last update is slower than that: holding it back
++            // limits nothing, and on a slow host the wait is time with nothing to run, half an interval a frame on
++            // average. Its update is safe to leave for the boundary: a bitmap drawn into the window was uploaded when
++            // the command came (canvas_base::add_draw_command), the composite draws that copy, and the client may draw
++            // its next frame into the bitmap meanwhile. With direct screen access on the screen the drawer still waits:
++            // the composite also copies the screen back into the buffer such a client draws into.
++            bool drawer_waits = (drawer != nullptr);
++            if (drawer_waits && client->get_ws().get_kernel_system()->get_config()->pace_only_fast_window_clients
++                && (crr >= client_resumed_) && (crr - client_resumed_ >= time_spend_per_frame_us)) {
++                if (scr->active_dsa_count_ == 0) {
++                    drawer_waits = false;
++                } else {
++                    static bool dsa_noted = false;
++                    if (!dsa_noted) {
++                        dsa_noted = true;
++                        LOG_INFO(SERVICE_WINDOW, "Window updates: direct screen access is active, so the client waits for each composite");
++                    }
++                }
++            }
++
++            client_resumed_ = drawer_waits ? next_frame_boundary : crr;
++
+             if (crr - last_fps_sync_ >= common::microsecs_per_sec) {
+                 scr->last_fps = fps_count_;
+ 
+@@ -638,8 +662,8 @@ namespace eka2l1::epoc {
+             scr->set_client_draw_pending();
+ 
+             sched->schedule(client->get_ws().get_graphics_driver(), scr, crr + wait_time);
+-            
+-            if (drawer) {
++
++            if (drawer_waits) {
+                 drawer->sleep(static_cast<std::uint32_t>(wait_time));
+             }
+ 

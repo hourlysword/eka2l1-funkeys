@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HourlySword <hourlysword.dev@gmail.com>
+Date: Tue, 27 Oct 2026 08:55:45 -0400
+Subject: [PATCH] Drivers: synchronous graphics commands end when the driver is
+ aborted
+
+send_sync_command() submitted a command and waited for its status
+without looking at aborted(). An aborted driver runs no more commands
+(the software driver drops what it is given, its thread has ended), so a
+synchronous command sent while the emulator stops waited forever. One
+did, intermittently: an animation timer fired a window server redraw,
+which reads the screen bitmap back synchronously, right after the
+frontend aborted the driver. The timing thread held the kernel lock
+while it waited, the OS thread blocked on that lock, and the frontend's
+join on the OS thread never returned.
+
+The wait now also ends on aborted(), and the command reports -1 (the
+callers already treat a non-zero status as a failure). The software
+driver sets its stop flag under the driver mutex, which the waiters
+check it under, so that a waiter cannot miss both the flag and the
+notification. (The OpenGL driver's abort() has the same unlocked flag;
+it is not built here and is left alone.)
+---
+ .../drivers/src/graphics/backend/soft/graphics_soft.cpp   | 8 +++++++-
+ src/emu/drivers/src/itc.cpp                               | 7 +++++--
+ 2 files changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp b/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
+index a5058b43e..8dfaed1e4 100755
+--- a/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
++++ b/src/emu/drivers/src/graphics/backend/soft/graphics_soft.cpp
+@@ -984,7 +984,13 @@ namespace eka2l1::drivers {
+ 
+     void soft_graphics_driver::abort() {
+         list_queue_.abort();
+-        should_stop_ = true;
++
++        {
++            // Set under the mutex that the waiters check aborted() under (send_sync_command, wait_for): set between
++            // a waiter's check and its wait, the flag and the notification would both be missed.
++            const std::lock_guard<std::mutex> guard(mut_);
++            should_stop_ = true;
++        }
+ 
+         cond_.notify_all();
+     }
+diff --git a/src/emu/drivers/src/itc.cpp b/src/emu/drivers/src/itc.cpp
+index c5041e011..f0909810c 100644
+--- a/src/emu/drivers/src/itc.cpp
++++ b/src/emu/drivers/src/itc.cpp
+@@ -42,11 +42,14 @@ namespace eka2l1::drivers {
+         cmd_list.size_ = 1;
+         *cmd_list.base_ = cmd;
+ 
++        // An aborted driver (the emulator stopping) runs no more commands, so this one may never finish: the wait
++        // ends on the abort too, or a caller holding the kernel lock (a window server redraw from a timer) would
++        // block the OS thread's shutdown for good.
+         std::unique_lock<std::mutex> ulock(drv->mut_);
+         drv->submit_command_list(cmd_list);
+-        drv->cond_.wait(ulock, [&]() { return status != -100; });
++        drv->cond_.wait(ulock, [&]() { return (status != -100) || drv->aborted(); });
+ 
+-        return status;
++        return (status == -100) ? -1 : status;
+     }
+ 
+     static std::uint64_t make_data_copy(const void *source, const std::size_t size) {
