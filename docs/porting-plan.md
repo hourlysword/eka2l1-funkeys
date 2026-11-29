@@ -388,8 +388,14 @@ is out of scope ([feasibility.md](feasibility.md)).
 - [ ] Thumb-2 build once interworking is checked; profile-guided build (as
       in my other projects)
 - [ ] Other N-Gage games tried; per-game key tables
-- [ ] Publishing: README, licences and notices (EKA2L1's GPL-3.0, the libraries
-      linked), credit to the EKA2L1 team
+- [ ] MIDI music: releases carry no MIDI sound bank (EKA2L1's own two, whose
+      licence is unclear, stay out of the OPK), so music a game plays as MIDI
+      is silent; Game A plays none. A freely licensed SF2 bank in the OPK, or
+      one of the player's own read from `FunKey/eka2l1` (EKA2L1's config
+      already has the bank paths)
+- [x] Publishing: README, licences and notices (EKA2L1's GPL-3.0, the libraries
+      linked: `licenses/` in the OPK, `scripts/funkey/licenses.sh`), credit to
+      the EKA2L1 team; releases by `scripts/funkey/make-release.sh`
 
 ## Open questions
 

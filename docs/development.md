@@ -16,6 +16,11 @@ scripts/build.sh funkey          # -> ~/eka2l1-funkeys-work/build-funkey/bin/eka
 scripts/funkey/make-opk.sh       # -> out/EKA2L1.opk and out/EKA2L1.png, for the console's Native games folder
 ```
 
+A release is built from what is committed: `scripts/funkey/make-release.sh v1.0.0` checks that the `funkey` branch is
+the patch series, builds, packages and checks the OPK (its `licenses/`: the licences, where the source is and the
+third-party notices, written by `licenses.sh`), and writes `out/eka2l1-funkeys-v1.0.0.zip`. Then the annotated tag and
+a draft release on GitHub with `EKA2L1.opk` and `EKA2L1.png`, published once approved.
+
 `scripts/build.sh host` builds the same frontend for the PC (frames to PNG files, no window), with the dyncom
 interpreter in place of the recompiler.
 

@@ -21,6 +21,7 @@ data, and EKA2L1 itself is fetched from upstream: the changes from this project 
 ## Limitations/Considerations
 
 - Currently only tested with one game. Other N-Gage games and apps are untested.
+- No MIDI music for now: the release carries no MIDI sound bank, so music a game plays as MIDI stays silent (the game tested plays none). A freely licensed bank, or support for one of your own, may come later.
 - The CPU overclocks to 1296 MHz while EKA2L1 is running (warmer, shorter battery life) and goes back to its usual clock afterwards. A text file `FunKey/eka2l1/launcher.cfg` with the line `cpu_mhz=1008` keeps the usual clock (480 to 1296 MHz in increments of 48; 0 leaves the clock alone).
 - The power button and the lid were tried in a test VM only: there the game stops, its files are written, and the console powers off within FunKey-OS's time. Not yet tried on a console.
 - No save states: after a power-off, the game starts again from its title (its own saves are kept).
@@ -81,7 +82,7 @@ The full write-ups are in [docs/](docs/).
 | `docs/` | the plan, the hardware notes, one write-up per milestone, building and testing (`development.md`) |
 | `patches/eka2l1/` | our changes to EKA2L1, as a `git am` series on the pinned commit |
 | `scripts/` | `env.sh` (paths), `fetch-upstream.sh`, `export-patches.sh`, `build.sh funkey\|host` |
-| `scripts/funkey/` | the FunKey SDK and GCC 14 (`get-sdk.sh`, `build-gcc.sh`), correct maths (`build-libm.sh`), ELF checks, the CPU clock tool, `make-opk.sh` (the OPK and its RetroFE picture), `make-kit.sh` (a kit for console tests), QEMU |
+| `scripts/funkey/` | the FunKey SDK and GCC 14 (`get-sdk.sh`, `build-gcc.sh`), correct maths (`build-libm.sh`), ELF checks, the CPU clock tool, `make-opk.sh` (the OPK and its RetroFE picture, with the licence notices from `licenses.sh`), `make-release.sh` (a release, built from what is committed), `make-kit.sh` (a kit for console tests), QEMU |
 | `scripts/vm/` | a FunKey test VM: the OPK run as FunKey-OS runs it, buttons pressed at set times, screen dumps, the sound recorded, the memory sampled under a cap |
 | `scripts/measure/` | instructions counted under `qemu-arm` (armprof), and per frame |
 | `scripts/device/` | running on the console over its USB network: scripted keys, memory, screen dumps, profiles (`fkprof`), the recompiled code's samples by host instruction |
@@ -111,7 +112,8 @@ hourlysword.dev@gmail.com: bugs, suggestions, rights-holder requests. Feel free 
 - [EKA2L1](https://github.com/EKA2L1/EKA2L1) by the EKA2L1 team: the Symbian OS and N-Gage emulator this port builds
   on.
 - Libraries built into the program, most of them through EKA2L1: [libarchive](https://libarchive.org),
-  [bzip2](https://sourceware.org/bzip2/), [cubeb](https://github.com/mozilla/cubeb),
+  [bzip2](https://sourceware.org/bzip2/), [Capstone](https://www.capstone-engine.org),
+  [cubeb](https://github.com/mozilla/cubeb),
   [fmt](https://github.com/fmtlib/fmt), [FreeType](https://freetype.org), [GLM](https://github.com/g-truc/glm),
   [libfat16](https://github.com/Vita3K/libfat16), [libpng](http://www.libpng.org/pub/png/libpng.html),
   [libtess2](https://github.com/memononen/libtess2), [libuv](https://libuv.org) and
@@ -120,11 +122,12 @@ hourlysword.dev@gmail.com: bugs, suggestions, rights-holder requests. Feel free 
   [miniBAE](https://github.com/EKA2L1/miniBAE), [MiniUPnP](https://miniupnp.tuxfamily.org),
   [pugixml](https://pugixml.org), [RE2](https://github.com/google/re2),
   [RectangleBinPack](https://github.com/juj/RectangleBinPack), [spdlog](https://github.com/gabime/spdlog),
-  [SQLite](https://sqlite.org), [stb_truetype](https://github.com/nothings/stb),
+  [SQLite](https://sqlite.org), [stb_image and stb_truetype](https://github.com/nothings/stb),
+  [thread-pool](https://github.com/bshoshany/thread-pool), [TinySoundFont](https://github.com/schellingb/TinySoundFont),
   [xxHash](https://github.com/Cyan4973/xxHash), [XZ Utils](https://tukaani.org/xz/) (liblzma),
   [yaml-cpp](https://github.com/jbeder/yaml-cpp), [zlib](https://zlib.net), the maths functions of
   [musl](https://musl.libc.org), and the menu's fallback font, [font8x8](https://github.com/dhepper/font8x8) by
-  Daniel Hepper.
+  Daniel Hepper. Their licence notices travel with the program, in the OPK's `licenses` folder.
 
 ## License
 
