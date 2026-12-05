@@ -3,6 +3,10 @@
 This project is a port of [EKA2L1](https://github.com/EKA2L1/EKA2L1), the Symbian OS and N-Gage emulator, to the
 [FunKey S](https://www.funkey-project.com/), for N-Gage games on its buttons.
 
+![release](https://img.shields.io/github/v/release/hourlysword/eka2l1-funkeys)
+![platform](https://img.shields.io/badge/platform-FunKey_S-blue)
+![licence](https://img.shields.io/badge/licence-GPL--3.0--or--later-blue)
+
 ## Features
 
 - **N-Gage games on the FunKey S:** EKA2L1 runs the N-Gage's own system from your firmware dump, and the game cards
